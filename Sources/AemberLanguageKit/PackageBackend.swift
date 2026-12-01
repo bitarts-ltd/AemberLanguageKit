@@ -10,11 +10,13 @@
     installed, and reads the dependency graph without the network
     (readGraph). PackageBackendRegistry lists the backends and finds
     the manifests in a project's root, so a project can have several
-    (a Swift package with a package.json for its website). Backends run
-    their tools through a PackageToolRunner, which tests replace with
-    saved output; ProcessPackageToolRunner finds the tool as builds do
-    (ExecutableFinder) and runs it with a time limit. Reading blocks,
-    so it happens off the main thread (ProjectPackages).
+    (a Swift package with a package.json for its website). A backend
+    is made for one project and given its I/O (ProjectIO): it reads the
+    manifest, lockfiles and checkouts through the project's file system,
+    and runs its tools through a PackageToolRunner, which tests replace
+    with saved output; ProcessPackageToolRunner runs them on the
+    project's ProcessHost with a time limit. Everything that reads is
+    asynchronous.
 
     A change to the dependencies is a PackageCommand: the tool's runs,
     which PackageChangeRunner hands to the project's BuildRunner, and
@@ -47,16 +49,21 @@ public protocol PackageBackend: AnyObject {
 
     /// @brief The manifest this backend handles in a folder.
     /// @param folder The folder, usually the project root
+    /// @param fileSystem The project's files
     /// @return The manifest, or nil if the folder has none
-    static func manifest(in folder: URL) -> URL?
+    static func manifest(in folder: URL, fileSystem: any ProjectFileSystem) async -> URL?
 
     /// @brief Creates the backend for a manifest.
     /// @param manifestURL The manifest
+    /// @param io The project's I/O: its files, where its tools run
     /// @param runner Runs the backend's tools
-    init(manifestURL: URL, runner: PackageToolRunner)
+    init(manifestURL: URL, io: ProjectIO, runner: PackageToolRunner)
 
     /// The manifest
     var manifestURL: URL { get }
+
+    /// The project's I/O the backend was made with
+    var io: ProjectIO { get }
 
     /// The files the backend reads the resolved graph from, whether
     /// they exist or not (Package.resolved, Cargo.lock, ...)
@@ -64,14 +71,14 @@ public protocol PackageBackend: AnyObject {
 
     /// @brief Whether the backend's tool is installed.
     /// @return Its status
-    func checkTool() -> PackageToolStatus
+    func checkTool() async -> PackageToolStatus
 
     /// @brief Reads the direct dependencies and the resolved graph,
     /// without the network or a resolve.
     /// @return The graph
     /// @throws PackageError when the manifest or the tool's output
     /// can't be read
-    func readGraph() throws -> PackageGraph
+    func readGraph() async throws -> PackageGraph
 
     /// @brief The line declaring a dependency in the manifest, for
     /// Show in Manifest.
@@ -129,14 +136,16 @@ public protocol PackageBackend: AnyObject {
     /// @brief Where the Add Package sheet may take a package from, for a
     /// manifest's folder; only .search hides its popup.
     /// @param folder The manifest's folder
+    /// @param io The project's I/O, for its configuration
     /// @return The sources, in the popup's order
-    static func addSources(in folder: URL) -> [PackageAddSource]
+    static func addSources(in folder: URL, io: ProjectIO) async -> [PackageAddSource]
 
     /// @brief Where the Add Package sheet finds packages from one source.
     /// @param source The source
     /// @param folder The manifest's folder, for its configuration
+    /// @param io The project's I/O, for its configuration and tools
     /// @return The search source, or nil when the package is typed
-    static func searchSource(for source: PackageAddSource, in folder: URL) -> PackageSearchSource?
+    static func searchSource(for source: PackageAddSource, in folder: URL, io: ProjectIO) async -> PackageSearchSource?
 
     /// @brief The name a dependency at a location is known by, to find
     /// it in the graph once added.
@@ -227,17 +236,34 @@ extension PackageBackend {
 
     /// @brief Search only, by default.
     /// @param folder The manifest's folder
+    /// @param io The project's I/O
     /// @return [.search]
-    public static func addSources(in folder: URL) -> [PackageAddSource] {
+    public static func addSources(in folder: URL, io: ProjectIO) async -> [PackageAddSource] {
         [.search]
     }
 
     /// @brief By default, searchSource() for a search, else none.
     /// @param source The source
     /// @param folder The manifest's folder
+    /// @param io The project's I/O
     /// @return The search source
-    public static func searchSource(for source: PackageAddSource, in folder: URL) -> PackageSearchSource? {
+    public static func searchSource(for source: PackageAddSource, in folder: URL, io: ProjectIO) async -> PackageSearchSource? {
         source == .search ? searchSource() : nil
+    }
+
+    /// @brief The manifest named `name` in a folder, if it is there.
+    /// @param name The manifest's name ("Cargo.toml")
+    /// @param folder The folder
+    /// @param fileSystem The project's files
+    /// @return The manifest, or nil
+    public static func manifest(named name: String, in folder: URL, fileSystem: any ProjectFileSystem) async -> URL? {
+        let url = folder.appendingPathComponent(name)
+        return await fileSystem.exists(url) ? url : nil
+    }
+
+    /// The project's files
+    public var fileSystem: any ProjectFileSystem {
+        io.fileSystem
     }
 
     /// @brief The last path component, lowercased, without .git.
@@ -312,8 +338,8 @@ extension PackageBackend {
     /// @param arguments The tool's arguments
     /// @return Its standard output
     /// @throws PackageError.toolFailed if it exits with an error
-    public func runTool(_ runner: PackageToolRunner, _ arguments: [String]) throws -> Data {
-        let result = try runner.run(Self.toolName, arguments: arguments, in: folder)
+    public func runTool(_ runner: PackageToolRunner, _ arguments: [String]) async throws -> Data {
+        let result = try await runner.run(Self.toolName, arguments: arguments, in: folder)
         guard result.status == 0 else {
             throw PackageError.toolFailed(
                 command: ([Self.toolName] + arguments).joined(separator: " "),
@@ -464,12 +490,12 @@ public struct PackageToolResult: Equatable, Sendable {
 }
 
 /// @brief Runs package managers' command line tools
-public protocol PackageToolRunner: AnyObject {
+public protocol PackageToolRunner: AnyObject, Sendable {
 
     /// @brief Finds a tool.
     /// @param tool Its name ("swift")
     /// @return Its path, or nil if it isn't installed
-    func find(_ tool: String) -> URL?
+    func find(_ tool: String) async -> URL?
 
     /// @brief Runs a tool and waits for it.
     /// @param tool Its name
@@ -477,7 +503,7 @@ public protocol PackageToolRunner: AnyObject {
     /// @param folder The folder it runs in
     /// @return What it printed and how it exited
     /// @throws PackageError.toolMissing or .timedOut
-    func run(_ tool: String, arguments: [String], in folder: URL) throws -> PackageToolResult
+    func run(_ tool: String, arguments: [String], in folder: URL) async throws -> PackageToolResult
 }
 
 // MARK: - JSON Helpers
@@ -500,10 +526,12 @@ public enum PackageJSON: Sendable {
 
     /// @brief Reads a file holding a JSON object.
     /// @param url The file
-    /// @return The object, or nil if the file doesn't exist
+    /// @param fileSystem The project's files
+    /// @return The object, or nil if the file doesn't exist or can't be
+    /// read
     /// @throws PackageError.unreadable if it isn't JSON
-    public static func object(at url: URL) throws -> [String: Any]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    public static func object(at url: URL, fileSystem: any ProjectFileSystem) async throws -> [String: Any]? {
+        guard let data = try? await fileSystem.read(url) else { return nil }
         return try object(data, name: url.lastPathComponent)
     }
 }

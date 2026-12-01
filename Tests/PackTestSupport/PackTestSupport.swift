@@ -93,11 +93,11 @@ public final class FakePackageToolRunner: PackageToolRunner, @unchecked Sendable
         }
     }
 
-    public func find(_ tool: String) -> URL? {
+    public func find(_ tool: String) async -> URL? {
         lock.withLock { installed.contains(tool) } ? URL(fileURLWithPath: "/usr/bin/\(tool)") : nil
     }
 
-    public func run(_ tool: String, arguments: [String], in folder: URL) throws -> PackageToolResult {
+    public func run(_ tool: String, arguments: [String], in folder: URL) async throws -> PackageToolResult {
         let line = ([tool] + arguments).joined(separator: " ")
         let (isInstalled, output) = lock.withLock { () -> (Bool, PackageToolResult?) in
             guard installed.contains(tool) else { return (false, nil) }

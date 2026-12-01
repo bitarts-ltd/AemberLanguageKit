@@ -47,7 +47,7 @@ struct MakeGeneratorTests {
             "tools/make",
             "cat \"\(dump.path)\""
         )
-        return (fixture, MakeGenerator(executablePath: make.path))
+        return (fixture, MakeGenerator(executablePath: make.path, io: .disk))
     }
 
     /// @brief Compile rules become compile commands in .aember.

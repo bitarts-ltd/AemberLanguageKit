@@ -13,6 +13,9 @@
     present in the project root, sourcekit-lsp automatically connects
     to the build server for full LSP support.
 
+    It is found on the project's host (PATH, then Homebrew's folders)
+    and run there, through the project's I/O.
+
     Install xcode-build-server via: brew install xcode-build-server
 */
 
@@ -46,70 +49,42 @@ enum XcodeBuildServerError: Error, LocalizedError {
 /// @brief Manages xcode-build-server for Xcode project LSP support.
 struct XcodeBuildServerManager {
 
-    private let fileManager = FileManager.default
-
     /// Path to xcode-build-server, or nil to search for it
     private let executablePath: String?
 
     /// Path to xcodebuild, used to list schemes
     private let xcodebuildPath: String
 
+    /// The project's I/O, where xcode-build-server runs
+    private let io: ProjectIO
+
+    /// Where Homebrew puts xcode-build-server, searched after PATH
+    static let searchDirectories = ["/opt/homebrew/bin", "/usr/local/bin"]
+
     /// @brief Create a manager.
     /// @param executablePath Path to xcode-build-server, or nil to search
     /// PATH and well-known locations. When set, only this path is used.
     /// @param xcodebuildPath Path to xcodebuild for scheme detection
+    /// @param io The project's I/O
     /// @return Nothing
-    init(
-        executablePath: String? = nil,
-        xcodebuildPath: String = "/usr/bin/xcodebuild"
-    ) {
+    init(executablePath: String? = nil, xcodebuildPath: String = "/usr/bin/xcodebuild", io: ProjectIO) {
         self.executablePath = executablePath
         self.xcodebuildPath = xcodebuildPath
+        self.io = io
     }
 
-    /// @brief Check if xcode-build-server is installed.
+    /// @brief Check if xcode-build-server is installed on the project's
+    /// host.
     /// @return Path to the executable if found, nil otherwise
-    func findExecutable() -> URL? {
+    func findExecutable() async -> URL? {
         if let executablePath {
-            return fileManager.isExecutableFile(atPath: executablePath)
-                ? URL(fileURLWithPath: executablePath)
-                : nil
-        }
-
-        let searchPaths = [
-            "/opt/homebrew/bin/xcode-build-server",
-            "/usr/local/bin/xcode-build-server"
-        ]
-
-        // Try which first
-        let whichProcess = Process()
-        whichProcess.executableURL =
-            URL(fileURLWithPath: "/usr/bin/which")
-        whichProcess.arguments = ["xcode-build-server"]
-        let pipe = Pipe()
-        whichProcess.standardOutput = pipe
-        whichProcess.standardError = FileHandle.nullDevice
-        try? whichProcess.run()
-        whichProcess.waitForExit()
-
-        if whichProcess.terminationStatus == 0 {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let path = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !path.isEmpty,
-               fileManager.isExecutableFile(atPath: path) {
-                return URL(fileURLWithPath: path)
+            let url = URL(fileURLWithPath: executablePath)
+            guard let info = try? await io.fileSystem.info(at: url), !info.isDirectory, info.isExecutable else {
+                return nil
             }
+            return url
         }
-
-        // Fall back to well-known locations
-        for path in searchPaths {
-            if fileManager.isExecutableFile(atPath: path) {
-                return URL(fileURLWithPath: path)
-            }
-        }
-
-        return nil
+        return await io.processHost.findExecutable(named: "xcode-build-server", also: Self.searchDirectories)
     }
 
     /// @brief Generate buildServer.json for an Xcode project.
@@ -124,105 +99,49 @@ struct XcodeBuildServerManager {
     /// @param scheme Optional scheme name; XcodeProjectLookup's if nil
     /// @param onOutput Optional callback for status messages
     /// @return URL of the generated buildServer.json file
-    func configure(
-        projectURL: URL,
-        workspace: String? = nil,
-        project: String? = nil,
-        scheme: String? = nil,
-        onOutput: ((String) -> Void)? = nil
-    ) async throws -> URL {
-        guard let executableURL = findExecutable() else {
+    func configure(projectURL: URL, workspace: String? = nil, project: String? = nil, scheme: String? = nil, onOutput: ((String) -> Void)? = nil) async throws -> URL {
+        guard let executableURL = await findExecutable() else {
             throw XcodeBuildServerError.notInstalled
         }
 
         // Determine workspace or project path
-        let (useWorkspace, useProject) = try determineProjectType(
-            projectURL: projectURL,
-            workspace: workspace,
-            project: project
-        )
+        let (useWorkspace, useProject) = try await determineProjectType(projectURL: projectURL, workspace: workspace, project: project)
 
         // Detect scheme if not provided
         let useScheme: String
         if let providedScheme = scheme {
             useScheme = providedScheme
         } else {
-            useScheme = try detectScheme(
-                projectURL: projectURL,
-                workspace: useWorkspace,
-                project: useProject,
-                onOutput: onOutput
-            )
+            useScheme = try await detectScheme(projectURL: projectURL, workspace: useWorkspace, project: useProject, onOutput: onOutput)
         }
 
-        onOutput?(
-            String(
-                format: PackStrings.text("Configuring xcode-build-server with scheme: %@").localized,
-                useScheme
-            )
-        )
+        onOutput?(String(format: PackStrings.text("Configuring xcode-build-server with scheme: %@").localized, useScheme))
 
         // Build arguments for xcode-build-server config
         var args = ["config", "-scheme", useScheme]
-
         if let ws = useWorkspace {
-            let workspacePath = projectURL
-                .appendingPathComponent(ws).path
-            args.append(contentsOf: ["-workspace", workspacePath])
+            args.append(contentsOf: ["-workspace", projectURL.appendingPathComponent(ws).path])
         } else if let proj = useProject {
-            let projectPath = projectURL
-                .appendingPathComponent(proj).path
-            args.append(contentsOf: ["-project", projectPath])
+            args.append(contentsOf: ["-project", projectURL.appendingPathComponent(proj).path])
         }
 
-        // Run xcode-build-server config
-        let process = Process()
-        process.executableURL = executableURL
-        process.arguments = args
-        process.currentDirectoryURL = projectURL
-
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        try process.run()
-
-        // Drain both pipes before waiting, so a chatty tool cannot
-        // block on a full pipe
-        let (outputData, errorData) = await process.readToEnd(
-            output: outputPipe,
-            error: errorPipe
-        )
-
-        if process.terminationStatus != 0 {
-            let errorOutput = String(
-                data: errorData,
-                encoding: .utf8
-            ) ?? ""
-            let stdOutput = String(
-                data: outputData,
-                encoding: .utf8
-            ) ?? ""
-            throw XcodeBuildServerError.configFailed(
-                errorOutput.isEmpty ? stdOutput : errorOutput
-            )
+        // Run xcode-build-server config on the project's host
+        let launch = ProcessLaunch(executable: executableURL, arguments: args, directory: projectURL)
+        guard let result = try await io.processHost.run(launch) else {
+            throw XcodeBuildServerError.configFailed("")
+        }
+        if result.status != 0 {
+            let errorOutput = String(data: result.errorOutput, encoding: .utf8) ?? ""
+            let stdOutput = String(data: result.output, encoding: .utf8) ?? ""
+            throw XcodeBuildServerError.configFailed(errorOutput.isEmpty ? stdOutput : errorOutput)
         }
 
-        let buildServerJSON = projectURL
-            .appendingPathComponent("buildServer.json")
-
-        guard fileManager.fileExists(
-            atPath: buildServerJSON.path
-        ) else {
-            throw XcodeBuildServerError.configFailed(
-                PackStrings.text("buildServer.json was not created").localized
-            )
+        let buildServerJSON = projectURL.appendingPathComponent("buildServer.json")
+        guard await io.fileSystem.exists(buildServerJSON) else {
+            throw XcodeBuildServerError.configFailed(PackStrings.text("buildServer.json was not created").localized)
         }
 
-        onOutput?(
-            PackStrings.text("xcode-build-server configured successfully. sourcekit-lsp will use Xcode's build system for indexing.").localized
-        )
+        onOutput?(PackStrings.text("xcode-build-server configured successfully. sourcekit-lsp will use Xcode's build system for indexing.").localized)
 
         return buildServerJSON
     }
@@ -237,18 +156,14 @@ struct XcodeBuildServerManager {
     /// XcodeProjectLookup's choice
     /// @throws XcodeBuildServerError.noProjectOrWorkspace when there
     /// is none
-    private func determineProjectType(
-        projectURL: URL,
-        workspace: String?,
-        project: String?
-    ) throws -> (workspace: String?, project: String?) {
+    private func determineProjectType(projectURL: URL, workspace: String?, project: String?) async throws -> (workspace: String?, project: String?) {
         if let ws = workspace {
             return (ws, nil)
         }
         if let proj = project {
             return (nil, proj)
         }
-        guard let found = XcodeProjectLookup.container(in: projectURL) else {
+        guard let found = await XcodeProjectLookup.container(in: projectURL, fileSystem: io.fileSystem) else {
             throw XcodeBuildServerError.noProjectOrWorkspace
         }
         return found
@@ -262,26 +177,12 @@ struct XcodeBuildServerManager {
     /// @return The scheme
     /// @throws XcodeBuildServerError.noSchemeAvailable when xcodebuild
     /// lists none
-    private func detectScheme(
-        projectURL: URL,
-        workspace: String?,
-        project: String?,
-        onOutput: ((String) -> Void)?
-    ) throws -> String {
-        let lookup = XcodeProjectLookup(xcodebuildPath: xcodebuildPath)
-        guard let scheme = lookup.scheme(
-            in: projectURL, workspace: workspace, project: project
-        ) else {
+    private func detectScheme(projectURL: URL, workspace: String?, project: String?, onOutput: ((String) -> Void)?) async throws -> String {
+        let lookup = XcodeProjectLookup(xcodebuildPath: xcodebuildPath, io: io)
+        guard let scheme = await lookup.scheme(in: projectURL, workspace: workspace, project: project) else {
             throw XcodeBuildServerError.noSchemeAvailable
         }
-
-        onOutput?(
-            String(
-                format: PackStrings.text("Detected scheme: %@").localized,
-                scheme
-            )
-        )
-
+        onOutput?(String(format: PackStrings.text("Detected scheme: %@").localized, scheme))
         return scheme
     }
 }

@@ -13,8 +13,9 @@
     finds them, in the nearest node_modules up from the package, and
     its files are its folder in node_modules when installed. Running
     `npm ls` instead would take seconds on a large project and reads
-    only what is installed. The parsers are static so tests feed them
-    saved files.
+    only what is installed. Files are read through the project's file
+    system, the installed packages' folders stat-ed in one call. The
+    parsers are static so tests feed them saved files.
 
     Changes run `npm install`, `npm uninstall` and `npm update`; a rule
     change installs the package again with the new requirement, in the
@@ -45,15 +46,17 @@ final class NPMBackend: PackageBackend {
         PackStrings.text("Install Node.js, from nodejs.org or Homebrew.").localized
     }
 
-    static func manifest(in folder: URL) -> URL? {
-        NodePackageManager.manifest(in: folder, for: .npm)
+    static func manifest(in folder: URL, fileSystem: any ProjectFileSystem) async -> URL? {
+        await NodePackageManager.manifest(in: folder, for: .npm, fileSystem: fileSystem)
     }
 
     let manifestURL: URL
+    let io: ProjectIO
     let runner: PackageToolRunner
 
-    init(manifestURL: URL, runner: PackageToolRunner) {
+    init(manifestURL: URL, io: ProjectIO, runner: PackageToolRunner) {
         self.manifestURL = manifestURL
+        self.io = io
         self.runner = runner
     }
 
@@ -61,16 +64,16 @@ final class NPMBackend: PackageBackend {
         [folder.appendingPathComponent("package-lock.json")]
     }
 
-    func checkTool() -> PackageToolStatus {
-        runner.find(Self.toolName).map { .available($0) } ?? .missing
+    func checkTool() async -> PackageToolStatus {
+        await runner.find(Self.toolName).map { .available($0) } ?? .missing
     }
 
-    func readGraph() throws -> PackageGraph {
-        guard let manifest = try PackageJSON.object(at: manifestURL) else {
+    func readGraph() async throws -> PackageGraph {
+        guard let manifest = try await PackageJSON.object(at: manifestURL, fileSystem: fileSystem) else {
             throw PackageError.unreadable(manifestURL.lastPathComponent)
         }
-        let lock = try PackageJSON.object(at: lockfileURLs[0])
-        return Self.graph(manifest: manifest, lock: lock, folder: folder)
+        let lock = try await PackageJSON.object(at: lockfileURLs[0], fileSystem: fileSystem)
+        return await Self.graph(manifest: manifest, lock: lock, folder: folder, fileSystem: fileSystem)
     }
 
     func declarationLine(of dependency: PackageDependency, in manifest: String) -> Int? {
@@ -252,8 +255,10 @@ final class NPMBackend: PackageBackend {
     /// @param manifest package.json's object
     /// @param lock package-lock.json's object, nil without the file
     /// @param folder The project's folder, for checkouts
+    /// @param fileSystem The project's files, where the checkouts are
+    /// stat-ed in one call and the members found
     /// @return The graph
-    static func graph(manifest: [String: Any], lock: [String: Any]?, folder: URL) -> PackageGraph {
+    static func graph(manifest: [String: Any], lock: [String: Any]?, folder: URL, fileSystem: any ProjectFileSystem) async -> PackageGraph {
         let rootName = manifest["name"] as? String ?? folder.lastPathComponent
         let direct = dependencies(of: manifest)
         guard let packages = lock?["packages"] as? [String: Any] else {
@@ -263,10 +268,9 @@ final class NPMBackend: PackageBackend {
                 isResolved: false,
                 hasEdges: false
             )
-            graph.members = members(of: manifest, folder: folder, packages: nil)
+            graph.members = await members(of: manifest, folder: folder, packages: nil, fileSystem: fileSystem)
             return graph
         }
-        let fileManager = FileManager.default
         var resolved: [ResolvedPackage] = []
         for key in packages.keys.sorted() where key.hasPrefix("node_modules/") || key.contains("/node_modules/") {
             guard var entry = packages[key] as? [String: Any] else { continue }
@@ -297,9 +301,13 @@ final class NPMBackend: PackageBackend {
                 name: name(ofKey: key),
                 version: entry["version"] as? String,
                 source: source,
-                checkout: fileManager.fileExists(atPath: checkout.path) ? checkout : nil,
+                checkout: checkout,
                 dependencies: children
             ))
+        }
+        let existing = await PackageWorkspaces.existing(resolved.compactMap(\.checkout), fileSystem: fileSystem)
+        for index in resolved.indices where resolved[index].checkout.map(existing.contains) != true {
+            resolved[index].checkout = nil
         }
         let dependencies = direct.map { dependency -> PackageDependency in
             var result = dependency
@@ -313,7 +321,7 @@ final class NPMBackend: PackageBackend {
             isResolved: true,
             hasEdges: true
         )
-        graph.members = members(of: manifest, folder: folder, packages: packages)
+        graph.members = await members(of: manifest, folder: folder, packages: packages, fileSystem: fileSystem)
         return graph
     }
 
@@ -322,11 +330,10 @@ final class NPMBackend: PackageBackend {
     /// @param manifest The root's package.json
     /// @param folder The root's folder
     /// @param packages The lockfile's packages, nil without one
+    /// @param fileSystem The project's files
     /// @return The members, by path
-    static func members(of manifest: [String: Any], folder: URL, packages: [String: Any]?) -> [PackageMember] {
-        let paths = PackageWorkspaces.folders(matching: PackageWorkspaces.patterns(in: manifest), in: folder)
-        return paths.compactMap { path in
-            guard let read = PackageWorkspaces.readMember(path, in: folder) else { return nil }
+    static func members(of manifest: [String: Any], folder: URL, packages: [String: Any]?, fileSystem: any ProjectFileSystem) async -> [PackageMember] {
+        await PackageWorkspaces.members(matching: PackageWorkspaces.patterns(in: manifest), in: folder, fileSystem: fileSystem).map { path, read in
             let dependencies = Self.dependencies(of: read.manifest).map { dependency -> PackageDependency in
                 var result = dependency
                 result.resolvedID = packages.flatMap { resolve(dependency.name, from: path, in: $0) }

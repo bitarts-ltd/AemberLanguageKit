@@ -9,10 +9,8 @@
 import Foundation
 import Testing
 import AemberLanguageKit
+import PackTestSupport
 @testable import RustPack
-
-/// @brief A context with nothing in it
-private struct NoContext: BuildSystemContext {}
 
 @Suite struct RustPackTests {
 
@@ -31,12 +29,12 @@ private struct NoContext: BuildSystemContext {}
         #expect(CargoBackend.searchSource() is CratesIOSearch)
     }
 
-    @Test func cargoBuildsAndTests() throws {
+    @Test func cargoBuildsAndTests() async throws {
         let root = URL(fileURLWithPath: "/work")
-        let build = try CargoBuildSystem().command(for: .build, in: root, config: nil, filter: nil, outputDirectory: root, context: NoContext())
+        let build = try await CargoBuildSystem().command(for: .build, in: root, config: nil, filter: nil, outputDirectory: root, context: DiskBuildContext())
         #expect(build.steps.map { [$0.executable] + $0.arguments } == [["cargo", "build", "--message-format=json"]])
         #expect(build.environmentIdentifier == "cargo")
-        let test = try CargoBuildSystem().command(for: .test, in: root, config: nil, filter: "adds", outputDirectory: root, context: NoContext())
+        let test = try await CargoBuildSystem().command(for: .test, in: root, config: nil, filter: "adds", outputDirectory: root, context: DiskBuildContext())
         #expect(test.steps.map { [$0.executable] + $0.arguments } == [["cargo", "test", "adds"]])
     }
 }

@@ -16,12 +16,18 @@
     day too; its signature isn't checked, as it only fills the sheet.
     When the list can't be downloaded, the last copy is used and
     listNotice says so; when the collection doesn't have the package,
-    its versions are its git tags (GitTags, `git ls-remote --tags`).
-    A URL typed in the search field is a result of its own.
+    its versions are its git tags (GitTags, `git ls-remote --tags`,
+    run on the project's host in the package's folder). One index is
+    shared, so its list is read once; the Add Package sheet gets it
+    through SwiftProjectPackageSearch, which lists tags for its
+    project. A URL typed in the search field is a result of its own.
+    The list and collections are Aember's own cache, on this Mac, so
+    they are read and written directly; everything of the project's
+    and its host's goes through the project's I/O.
 
     SwiftRegistryConfiguration reads the package registries SwiftPM is
     set up with (the project's .swiftpm/configuration/registries.json
-    over the user's ~/.swiftpm one, a scope's registry over the
+    over the ~/.swiftpm one of the user the project's host runs as, a scope's registry over the
     default), and SwiftRegistrySearch lists a registry package's
     releases (GET {registry}/{scope}/{name}) for the version popup. A
     registry that wants a login leaves the version to be typed.
@@ -38,11 +44,12 @@ enum GitTags {
     /// @brief Lists a repository's version tags.
     /// @param location Its URL or path
     /// @param runner Runs git
+    /// @param folder The folder git runs in, the package's
     /// @return The versions, newest first, without a leading "v"
     /// @throws PackageError when git is missing or fails
-    static func versions(of location: String, runner: PackageToolRunner) throws -> [String] {
+    static func versions(of location: String, runner: PackageToolRunner, in folder: URL) async throws -> [String] {
         let checked = try PackageCommand.checked(location)
-        let result = try runner.run("git", arguments: ["ls-remote", "--tags", "--refs", checked], in: FileManager.default.temporaryDirectory)
+        let result = try await runner.run("git", arguments: ["ls-remote", "--tags", "--refs", checked], in: folder)
         guard result.status == 0 else {
             // l10n-exempt: a command line
             throw PackageError.toolFailed(command: "git ls-remote --tags \(checked)", message: result.errorText)
@@ -98,7 +105,8 @@ final class SwiftPackageIndexSearch: PackageSearchSource {
     let indexURL: URL
     let cacheFolder: URL
     private let http: PackageHTTP
-    private let runner: PackageToolRunner
+    private let runner: PackageToolRunner?
+    private let tagsFolder: URL?
     private let now: () -> Date
     private let lock = NSLock()
     private var list: [String]?
@@ -110,14 +118,17 @@ final class SwiftPackageIndexSearch: PackageSearchSource {
     /// @param indexURL The index, for collections
     /// @param cacheFolder Where downloads are kept
     /// @param http The client
-    /// @param runner Runs git for tags
+    /// @param runner Runs git for tags; with none, a package the
+    /// collections lack has no versions listed
+    /// @param tagsFolder The folder git runs in
     /// @param now The clock
     init(
         listURL: URL = defaultListURL,
         indexURL: URL = defaultIndexURL,
         cacheFolder: URL = defaultCacheFolder,
         http: PackageHTTP = PackageHTTP(),
-        runner: PackageToolRunner = ProcessPackageToolRunner(),
+        runner: PackageToolRunner? = nil,
+        tagsFolder: URL? = nil,
         now: @escaping () -> Date = Date.init
     ) {
         self.listURL = listURL
@@ -125,6 +136,7 @@ final class SwiftPackageIndexSearch: PackageSearchSource {
         self.cacheFolder = cacheFolder
         self.http = http
         self.runner = runner
+        self.tagsFolder = tagsFolder
         self.now = now
     }
 
@@ -152,15 +164,27 @@ final class SwiftPackageIndexSearch: PackageSearchSource {
     }
 
     func details(of result: PackageSearchResult) async throws -> PackageSearchDetails {
+        try await details(of: result, runner: runner, folder: tagsFolder)
+    }
+
+    /// @brief A result's details: its owner's collection's, else its
+    /// git tags listed with a runner.
+    /// @param result The result
+    /// @param runner Runs git, or nil to list no tags
+    /// @param folder The folder git runs in
+    /// @return The details
+    /// @throws When the tags can't be listed
+    func details(of result: PackageSearchResult, runner: PackageToolRunner?, folder: URL?) async throws -> PackageSearchDetails {
         if let (owner, _) = Self.ownerAndRepository(of: result.location),
            let collection = try? await collection(owner: owner),
            let details = Self.details(of: result.location, in: collection),
            !details.versions.isEmpty {
             return details
         }
-        let runner = runner
-        let location = result.location
-        let versions = try await Task.detached { try GitTags.versions(of: location, runner: runner) }.value
+        guard let runner, let folder else {
+            return PackageSearchDetails(summary: result.summary, versions: [])
+        }
+        let versions = try await GitTags.versions(of: result.location, runner: runner, in: folder)
         return PackageSearchDetails(summary: result.summary, versions: versions)
     }
 
@@ -381,6 +405,47 @@ final class SwiftPackageIndexSearch: PackageSearchSource {
     }
 }
 
+/// @brief The Swift Package Index for one project: searches the shared
+/// index, and lists a package's git tags on the project's host
+final class SwiftProjectPackageSearch: PackageSearchSource {
+
+    /// The shared index
+    let index: SwiftPackageIndexSearch
+
+    /// Runs git on the project's host
+    let runner: PackageToolRunner
+
+    /// The package's folder, where git runs
+    let folder: URL
+
+    /// @brief The index for a project.
+    /// @param index The shared index
+    /// @param runner Runs git on the project's host
+    /// @param folder The package's folder
+    /// @return The source
+    init(index: SwiftPackageIndexSearch, runner: PackageToolRunner, folder: URL) {
+        self.index = index
+        self.runner = runner
+        self.folder = folder
+    }
+
+    var listDate: Date? {
+        index.listDate
+    }
+
+    var listNotice: String? {
+        index.listNotice
+    }
+
+    func search(_ text: String) async throws -> [PackageSearchResult] {
+        try await index.search(text)
+    }
+
+    func details(of result: PackageSearchResult) async throws -> PackageSearchDetails {
+        try await index.details(of: result, runner: runner, folder: folder)
+    }
+}
+
 // MARK: - Registries
 
 /// @brief The Swift package registries SwiftPM is set up with
@@ -398,18 +463,22 @@ struct SwiftRegistryConfiguration: Equatable {
     }
 
     /// @brief The configuration for a project: its own file's entries
-    /// over the user's.
+    /// over those of the user the project's host runs as.
+    /// @detail
+    /// Both files are read in one call through the project's file
+    /// system; the home folder is the host's HOME.
     /// @param folder The package's folder
-    /// @param home The user's home folder
+    /// @param io The project's I/O
     /// @return The configuration
-    static func load(
-        for folder: URL,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> SwiftRegistryConfiguration {
+    static func load(for folder: URL, io: ProjectIO) async -> SwiftRegistryConfiguration {
         let path = ".swiftpm/configuration/registries.json"
-        let user = (try? Data(contentsOf: home.appendingPathComponent(path))).map(parse) ?? SwiftRegistryConfiguration()
-        let project = (try? Data(contentsOf: folder.appendingPathComponent(path))).map(parse) ?? SwiftRegistryConfiguration()
-        return project.over(user)
+        let projectFile = folder.appendingPathComponent(path)
+        let userFile = await io.processHost.homeDirectory()?.appendingPathComponent(path)
+        let files = await io.fileSystem.read([projectFile] + (userFile.map { [$0] } ?? []))
+        func configuration(_ url: URL?) -> SwiftRegistryConfiguration {
+            url.flatMap { try? files[$0]?.get() }.map(parse) ?? SwiftRegistryConfiguration()
+        }
+        return configuration(projectFile).over(configuration(userFile))
     }
 
     /// @brief Reads a registries.json.

@@ -22,6 +22,21 @@ struct MakeImplicitRuleResolver {
     /// Pattern rules in the order make tries them
     let patternRules: [MakeRule]
 
+    /// @brief The prerequisites any pattern rule could ask about for a
+    /// target, so their existence can be checked in one call before
+    /// resolve(_:fileExists:) runs.
+    /// @param target A file entry without commands
+    /// @return The instantiated prerequisites of every pattern rule
+    /// whose target pattern matches, as make prints them
+    func prerequisiteCandidates(for target: MakeRule) -> [String] {
+        patternRules.flatMap { patternRule -> [String] in
+            guard let match = Self.match(target.target, pattern: patternRule.target) else {
+                return []
+            }
+            return patternRule.dependencies.map { Self.instantiate($0, with: match) }
+        }
+    }
+
     /// @brief Build a rule for a target from the first pattern rule that
     /// applies.
     /// @detail

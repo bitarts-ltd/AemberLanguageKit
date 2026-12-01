@@ -46,18 +46,20 @@ struct SwiftPackageSearchTests {
         #expect(GitTags.parse(output) == ["2.0.0-beta.1", "1.10.0", "1.2.0", "1.0.0"])
     }
 
-    @Test func tagsComeFromGit() throws {
+    @Test func tagsComeFromGit() async throws {
         let runner = FakePackageToolRunner()
         runner.installed.insert("git")
         let url = "https://example.com/kit.git"
         runner.answer("git ls-remote --tags --refs \(url)", with: Data("1\trefs/tags/0.1.0\n2\trefs/tags/0.2.0\n".utf8))
-        #expect(try GitTags.versions(of: url, runner: runner) == ["0.2.0", "0.1.0"])
-        #expect(throws: PackageError.self) {
-            try GitTags.versions(of: "-x", runner: runner)
+        let folder = URL(fileURLWithPath: "/work/App")
+        #expect(try await GitTags.versions(of: url, runner: runner, in: folder) == ["0.2.0", "0.1.0"])
+        #expect(runner.commands.last?.folder == folder)
+        await #expect(throws: PackageError.self) {
+            try await GitTags.versions(of: "-x", runner: runner, in: folder)
         }
         runner.answer("git ls-remote --tags --refs https://example.com/gone.git", with: Data(), status: 128, error: "fatal: not found")
-        #expect(throws: PackageError.toolFailed(command: "git ls-remote --tags https://example.com/gone.git", message: "fatal: not found")) {
-            try GitTags.versions(of: "https://example.com/gone.git", runner: runner)
+        await #expect(throws: PackageError.toolFailed(command: "git ls-remote --tags https://example.com/gone.git", message: "fatal: not found")) {
+            try await GitTags.versions(of: "https://example.com/gone.git", runner: runner, in: folder)
         }
     }
 
@@ -130,6 +132,7 @@ struct SwiftPackageSearchTests {
                 cacheFolder: cache.url,
                 http: PackageHTTP(session: service.session),
                 runner: runner,
+                tagsFolder: cache.url,
                 now: { [unowned self] in self.now }
             )
         }
@@ -226,9 +229,25 @@ struct SwiftPackageSearchTests {
         #expect(try await source.details(of: PackageSearchResult(name: "lone/kit", location: lone)).versions == ["1.0.0"])
     }
 
+    @Test func aProjectsSearchListsTagsInItsFolder() async throws {
+        let harness = try Harness()
+        defer { harness.cache.remove() }
+        let index = harness.source()
+        let folder = URL(fileURLWithPath: "/work/App")
+        let project = SwiftProjectPackageSearch(index: index, runner: harness.runner, folder: folder)
+        let lone = "https://github.com/lone/kit.git"
+        harness.runner.answer("git ls-remote --tags --refs \(lone)", with: Data("1\trefs/tags/1.0.0\n".utf8))
+        #expect(try await project.details(of: PackageSearchResult(name: "lone/kit", location: lone)).versions == ["1.0.0"])
+        #expect(harness.runner.commands.last?.folder == folder)
+
+        // The shared index without a runner lists no tags
+        let bare = SwiftPackageIndexSearch(indexURL: URL(string: "https://index.test")!, cacheFolder: harness.cache.url, http: PackageHTTP(session: harness.service.session))
+        #expect(try await bare.details(of: PackageSearchResult(name: "lone/kit", location: lone)).versions.isEmpty)
+    }
+
     // MARK: - Registries
 
-    @Test func registryConfiguration() throws {
+    @Test func registryConfiguration() async throws {
         let folder = try PackageTempFolder()
         defer { folder.remove() }
         let home = folder.url.appendingPathComponent("home")
@@ -239,15 +258,24 @@ struct SwiftPackageSearchTests {
         try folder.write("project/.swiftpm/configuration/registries.json", """
             {"registries": {"Acme": {"url": "https://acme.test/swift"}}, "version": 1}
             """)
-        let configuration = SwiftRegistryConfiguration.load(for: project, home: home)
+        let configuration = await SwiftRegistryConfiguration.load(for: project, io: io(home: home))
         #expect(!configuration.isEmpty)
         #expect(configuration.registry(for: "acme.Kit")?.absoluteString == "https://acme.test/swift")
         #expect(configuration.registry(for: "tools.lint")?.absoluteString == "https://tools.test")
         #expect(configuration.registry(for: "other.thing")?.absoluteString == "https://user.test")
-        let none = SwiftRegistryConfiguration.load(for: project, home: folder.url.appendingPathComponent("nobody"))
+        let none = await SwiftRegistryConfiguration.load(for: project, io: io(home: folder.url.appendingPathComponent("nobody")))
         #expect(none.registry(for: "other.thing") == nil)
-        #expect(SwiftRegistryConfiguration.load(for: folder.url, home: folder.url).isEmpty)
+        #expect(await SwiftRegistryConfiguration.load(for: folder.url, io: io(home: folder.url)).isEmpty)
+        // A host without HOME has only the project's
+        let homeless = ProjectIO(fileSystem: DiskProjectFileSystem(), processHost: DiskProcessHost(environment: [:]))
+        #expect(await SwiftRegistryConfiguration.load(for: project, io: homeless).registry(for: "other.thing") == nil)
+        #expect(await SwiftRegistryConfiguration.load(for: project, io: homeless).registry(for: "acme.Kit") != nil)
         #expect(SwiftRegistryConfiguration.parse(Data("nonsense".utf8)).isEmpty)
+    }
+
+    /// @brief A project's I/O on this Mac whose host's home is a folder.
+    private func io(home: URL) -> ProjectIO {
+        ProjectIO(fileSystem: DiskProjectFileSystem(), processHost: DiskProcessHost(environment: ["HOME": home.path]))
     }
 
     @Test func registryReleases() async throws {

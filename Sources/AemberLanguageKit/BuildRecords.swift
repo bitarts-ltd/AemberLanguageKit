@@ -449,14 +449,15 @@ public struct BuildReportReader: Sendable {
     /// The format it reads ("xcresult"), as commands name it
     public let identifier: String
 
-    /// Reads a report; nil when it can't be read
-    public let read: @Sendable (URL) -> BuildReport?
+    /// Reads a report, through the project's I/O (where the command
+    /// ran); nil when it can't be read
+    public let read: @Sendable (URL, ProjectIO) async -> BuildReport?
 
     /// @brief A reader.
     /// @param identifier The format it reads
     /// @param read Reads a report
     /// @return The reader
-    public init(identifier: String, read: @escaping @Sendable (URL) -> BuildReport?) {
+    public init(identifier: String, read: @escaping @Sendable (URL, ProjectIO) async -> BuildReport?) {
         self.identifier = identifier
         self.read = read
     }

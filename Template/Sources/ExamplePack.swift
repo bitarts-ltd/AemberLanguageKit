@@ -94,7 +94,7 @@ final class ExamplePack: LanguagePack {
     /// @brief Called when Aember enables the pack, before it asks for
     /// the pack's contributions.
     /// @param context What Aember gives the pack: its version, a log,
-    /// settings, and finding commands
+    /// and settings
     /// @return None
     func activate(context: any LanguagePackContext) {
         context.log("Example pack enabled")

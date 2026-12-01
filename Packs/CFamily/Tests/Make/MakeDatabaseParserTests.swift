@@ -293,7 +293,7 @@ struct MakeDatabaseParserTests {
             printf '# Variables\\nX = 1\\n# Files\\n'
             """)
         try fixture.write(".aember/make-env", "AEMBER_TEST_MAKE=yes\n")
-        let parser = MakeDatabaseParser(executablePath: make.path)
+        let parser = MakeDatabaseParser(executablePath: make.path, io: .disk)
         let variables = try await parser.parse(projectURL: fixture.root)
             .first?.variables
         #expect(variables == ["X": "1"])
@@ -313,7 +313,7 @@ struct MakeDatabaseParserTests {
             echo "make: *** No rule to make target" >&2
             exit 2
             """)
-        let parser = MakeDatabaseParser(executablePath: make.path)
+        let parser = MakeDatabaseParser(executablePath: make.path, io: .disk)
         let variables = try await parser.parse(projectURL: fixture.root)
             .first?.variables
         #expect(variables?["X"] == "1")
@@ -323,7 +323,7 @@ struct MakeDatabaseParserTests {
     @Test func failureWithoutOutputThrows() async throws {
         let fixture = try BuildSystemFixture()
         let make = try fixture.writeScript("tools/make", "exit 3")
-        let parser = MakeDatabaseParser(executablePath: make.path)
+        let parser = MakeDatabaseParser(executablePath: make.path, io: .disk)
         let error = await #expect(throws: CompilationDatabaseError.self) {
             _ = try await parser.parse(projectURL: fixture.root)
         }
@@ -348,7 +348,7 @@ struct MakeDatabaseParserTests {
             done
             printf '# Files\\n'
             """)
-        let parser = MakeDatabaseParser(executablePath: make.path)
+        let parser = MakeDatabaseParser(executablePath: make.path, io: .disk)
         let variables = try await parser.parse(projectURL: fixture.root)
             .first?.variables
         #expect(variables?.count == 4000)

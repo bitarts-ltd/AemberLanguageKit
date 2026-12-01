@@ -27,12 +27,12 @@ struct SwiftPMBuildSystem: DetectableBuildSystem {
         ["Package.swift"]
     }
 
-    static func detect(in projectRoot: URL) -> SwiftPMBuildSystem? {
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> SwiftPMBuildSystem? {
         let system = SwiftPMBuildSystem()
-        return system.buildFileURL(in: projectRoot) != nil ? system : nil
+        return await system.buildFileURL(in: projectRoot, fileSystem: io.fileSystem) != nil ? system : nil
     }
 
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         if action == .build {
             return single("swift", ["build"])
         }
@@ -41,7 +41,7 @@ struct SwiftPMBuildSystem: DetectableBuildSystem {
 
     func compilationDatabase(for projectURL: URL, context: any BuildSystemContext, onOutput: ((String) -> Void)?) async throws -> CompilationDatabaseOutput {
         let manager = context.xcodeBuildServerManager
-        if manager.findExecutable() != nil, let xcode = XcodeBuildSystem.detect(in: projectURL), let url = try? await manager.configure(projectURL: projectURL, workspace: xcode.workspace, project: xcode.project, scheme: xcode.scheme, onOutput: onOutput) {
+        if await manager.findExecutable() != nil, let xcode = await XcodeBuildSystem.detect(in: projectURL, io: context.io), let url = try? await manager.configure(projectURL: projectURL, workspace: xcode.workspace, project: xcode.project, scheme: xcode.scheme, onOutput: onOutput) {
             return .buildServer(url)
         }
         return .native(projectURL.appendingPathComponent("Package.swift"))

@@ -33,7 +33,7 @@ struct NPMCommandTests {
     // MARK: - npm
 
     private var npm: NPMBackend {
-        NPMBackend(manifestURL: root.appendingPathComponent("package.json"), runner: runner)
+        NPMBackend(manifestURL: root.appendingPathComponent("package.json"), io: .disk, runner: runner)
     }
 
     private var npmGraph: PackageGraph {

@@ -61,10 +61,10 @@ struct XcodeResultBundleReaderTests {
     }
 
     /// @brief A bundle is read with build-results and test-results.
-    @Test func readsBundleThroughTool() throws {
+    @Test func readsBundleThroughTool() async throws {
         let build = try fixtures.data("xcresult-build.json")
         let calls = Calls()
-        let result = XcodeResultBundleReader.read(
+        let result = await XcodeResultBundleReader.read(
             bundle: URL(fileURLWithPath: "/tmp/R.xcresult")
         ) { arguments in
             calls.append(arguments)

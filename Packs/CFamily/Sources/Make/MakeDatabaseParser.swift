@@ -4,12 +4,13 @@
     @copyright Copyright © 2026 BitArts, Ltd (warren@bitarts.us). MIT License: see LICENSE.
     @brief Parses Make's internal database dump from `make -p`.
     @details
-    Executes `make -p -n` to get Make's internal rule database, then parses
-    the structured output to extract variable definitions, file rules, and
-    the pattern rules from the implicit rules section, which
-    MakeImplicitRuleResolver applies to file entries make printed without
-    commands. This is more robust than parsing `make -n` output because it
-    provides structured data even when source files don't exist.
+    Executes `make -p -n` on the project's host to get Make's internal
+    rule database, then parses the structured output to extract variable
+    definitions, file rules, and the pattern rules from the implicit rules
+    section, which MakeImplicitRuleResolver applies to file entries make
+    printed without commands. This is more robust than parsing `make -n`
+    output because it provides structured data even when source files
+    don't exist.
 
     Even with -n, make runs the commands that invoke $(MAKE), so a
     recursive Makefile prints one database per sub-make, each when that
@@ -91,12 +92,18 @@ class MakeDatabaseParser {
     /// Path to the make executable, or nil to search for it
     private let executablePath: String?
 
+    /// The project's files and where make runs; nil for a parser that
+    /// only parses output it is given
+    private let io: ProjectIO?
+
     /// @brief Create a parser.
     /// @param executablePath Path to the make executable, or nil to
     /// locate it at run time
+    /// @param io The project's I/O, to run make; nil to parse only
     /// @return Nothing
-    init(executablePath: String? = nil) {
+    init(executablePath: String? = nil, io: ProjectIO? = nil) {
         self.executablePath = executablePath
+        self.io = io
     }
 
     /// @brief Execute make -p and parse its databases.
@@ -114,62 +121,38 @@ class MakeDatabaseParser {
     // MARK: - Private Methods
 
     /// @brief Execute make -p -n to dump database.
+    /// @detail
+    /// make runs on the project's host, with the project's make
+    /// environment.
     /// @param projectURL The project directory
     /// @return The stdout output from make
     private func executeMakeDatabaseDump(projectURL: URL) async throws -> String {
-        // Find make executable
-        guard let makePath = executablePath
-            ?? ExecutableFinder.findExecutable(named: "make") else {
+        guard let io else {
             throw CompilationDatabaseError.toolNotFound("make")
         }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: makePath)
+        let make: URL? = if let executablePath { URL(fileURLWithPath: executablePath) } else { await io.processHost.findExecutable(named: "make") }
+        guard let make else {
+            throw CompilationDatabaseError.toolNotFound("make")
+        }
+        var environment = await BuildEnvironmentLoader.loadEnvironment(projectURL: projectURL, identifier: "make", io: io)
+        // Ensure consistent output format
+        environment["LC_ALL"] = "C"
         // -e: Environment variables override Makefile assignments
         // -p: Print database
         // -n: Don't run commands
-        process.arguments = ["-e", "-p", "-n"]
-        process.currentDirectoryURL = projectURL
-
-        // Load environment from .aember/make-env if it exists
-        var environment = BuildEnvironmentLoader.loadEnvironment(
-            projectURL: projectURL,
-            identifier: "make"
-        )
-        // Ensure consistent output format
-        environment["LC_ALL"] = "C"
-        process.environment = environment
-
-        // Capture output
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        // Run process
-        try process.run()
-
-        // Drain stdout and stderr, then wait for make to exit
-        let (outputData, _) = await process.readToEnd(
-            output: outputPipe,
-            error: errorPipe
-        )
-
-        guard let output = String(data: outputData, encoding: .utf8) else {
+        let launch = ProcessLaunch(executable: make, arguments: ["-e", "-p", "-n"], directory: projectURL, environment: environment)
+        guard let result = try await io.processHost.run(launch) else {
             throw CompilationDatabaseError.invalidOutput
         }
-
-        // Check exit status (make -p -n can succeed even if build would fail)
-        if process.terminationStatus != 0 && process.terminationStatus != 2 {
-            // Status 2 is common when Makefile has issues but database still dumps
-            // Only fail if we got no output
-            if output.isEmpty {
-                throw CompilationDatabaseError.makeExecutionFailed(
-                    status: process.terminationStatus
-                )
-            }
+        guard let output = String(data: result.output, encoding: .utf8) else {
+            throw CompilationDatabaseError.invalidOutput
         }
-
+        // make -p -n can succeed even if a build would fail; status 2 is
+        // common when a Makefile has issues but the database still dumps,
+        // so fail only with no output
+        if result.status != 0 && result.status != 2 && output.isEmpty {
+            throw CompilationDatabaseError.makeExecutionFailed(status: result.status)
+        }
         return output
     }
 

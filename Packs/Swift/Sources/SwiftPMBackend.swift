@@ -12,7 +12,8 @@
     checkouts from `swift package show-dependencies --format json`,
     which would otherwise resolve and fetch. Before that, the pins show
     as a flat list without edges, and path dependencies as themselves.
-    The parsers are static so tests feed them saved output.
+    The parsers are static so tests feed them saved output. Files are
+    read, and the checkouts listed, through the project's file system.
 
     Changes run `swift package add-dependency` (then
     add-target-dependency per product), `update` and `resolve`. SwiftPM
@@ -34,16 +35,17 @@ final class SwiftPMBackend: PackageBackend {
         PackStrings.text("Install Xcode, or the Swift toolchain from swift.org.").localized
     }
 
-    static func manifest(in folder: URL) -> URL? {
-        let url = folder.appendingPathComponent("Package.swift")
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    static func manifest(in folder: URL, fileSystem: any ProjectFileSystem) async -> URL? {
+        await manifest(named: "Package.swift", in: folder, fileSystem: fileSystem)
     }
 
     let manifestURL: URL
+    let io: ProjectIO
     let runner: PackageToolRunner
 
-    init(manifestURL: URL, runner: PackageToolRunner) {
+    init(manifestURL: URL, io: ProjectIO, runner: PackageToolRunner) {
         self.manifestURL = manifestURL
+        self.io = io
         self.runner = runner
     }
 
@@ -51,33 +53,27 @@ final class SwiftPMBackend: PackageBackend {
         [folder.appendingPathComponent("Package.resolved")]
     }
 
-    func checkTool() -> PackageToolStatus {
-        runner.find(Self.toolName).map { .available($0) } ?? .missing
+    func checkTool() async -> PackageToolStatus {
+        await runner.find(Self.toolName).map { .available($0) } ?? .missing
     }
 
-    func readGraph() throws -> PackageGraph {
-        let dump = try Self.parseDump(
-            runTool(runner, ["package", "dump-package"]),
-            folder: folder
-        )
+    func readGraph() async throws -> PackageGraph {
+        let dump = try Self.parseDump(await runTool(runner, ["package", "dump-package"]), folder: folder)
         let resolvedURL = lockfileURLs[0]
-        let pins = FileManager.default.fileExists(atPath: resolvedURL.path)
-            ? try Self.parseResolved(Data(contentsOf: resolvedURL))
-            : nil
-        var tree: SwiftPMShowDependencies?
         let state = folder.appendingPathComponent(".build/workspace-state.json")
-        if FileManager.default.fileExists(atPath: state.path) {
-            tree = try? Self.parseShowDependencies(
-                runTool(runner, ["package", "show-dependencies", "--format", "json"])
-            )
+        let checkouts = folder.appendingPathComponent(".build/checkouts")
+        let found = await fileSystem.infos(at: [resolvedURL, state])
+        var pins: [Pin]?
+        if found[resolvedURL] != nil {
+            pins = try Self.parseResolved(await fileSystem.read(resolvedURL))
         }
-        return Self.graph(
-            dump: dump,
-            pins: pins,
-            tree: tree,
-            checkouts: folder.appendingPathComponent(".build/checkouts"),
-            registries: SwiftRegistryConfiguration.load(for: folder)
-        )
+        var tree: SwiftPMShowDependencies?
+        if found[state] != nil {
+            tree = try? Self.parseShowDependencies(await runTool(runner, ["package", "show-dependencies", "--format", "json"]))
+        }
+        let checkedOut = Set(((try? await fileSystem.contentsOfDirectory(at: checkouts)) ?? []).map(\.name))
+        let registries = await SwiftRegistryConfiguration.load(for: folder, io: io)
+        return Self.graph(dump: dump, pins: pins, tree: tree, checkouts: checkouts, checkedOut: checkedOut, registries: registries)
     }
 
     func declarationLine(of dependency: PackageDependency, in manifest: String) -> Int? {
@@ -441,6 +437,7 @@ final class SwiftPMBackend: PackageBackend {
     /// @param pins Package.resolved's pins, nil without the file
     /// @param tree show-dependencies' tree, nil if not run
     /// @param checkouts The .build/checkouts folder
+    /// @param checkedOut The names of the folders in it
     /// @param registries The package registries, for registry pins'
     /// sources
     /// @return The graph
@@ -449,6 +446,7 @@ final class SwiftPMBackend: PackageBackend {
         pins: [Pin]?,
         tree: SwiftPMShowDependencies?,
         checkouts: URL,
+        checkedOut: Set<String> = [],
         registries: SwiftRegistryConfiguration = SwiftRegistryConfiguration()
     ) -> PackageGraph {
         var packages: [String: ResolvedPackage] = [:]
@@ -460,7 +458,6 @@ final class SwiftPMBackend: PackageBackend {
             packages[package.id] = package
         }
 
-        let fileManager = FileManager.default
         for pin in pins ?? [] {
             let source: PackageSource
             switch pin.kind {
@@ -473,8 +470,8 @@ final class SwiftPMBackend: PackageBackend {
             }
             let folderName = identity(ofLocation: pin.location)
             let checkout = [pin.identity, folderName, URL(fileURLWithPath: pin.location).deletingPathExtension().lastPathComponent]
+                .first { checkedOut.contains($0) }
                 .map { checkouts.appendingPathComponent($0) }
-                .first { fileManager.fileExists(atPath: $0.path) }
             add(ResolvedPackage(
                 id: pin.identity,
                 name: pin.identity,

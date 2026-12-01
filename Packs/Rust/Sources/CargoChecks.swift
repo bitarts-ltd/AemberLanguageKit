@@ -18,11 +18,7 @@ import AemberLanguageKit
 extension CargoBackend {
 
     func check(graph: PackageGraph, http: PackageHTTP) async -> PackageCheckResult {
-        let runner = runner
-        let folder = folder
-        return await Task.detached {
-            Self.check(graph: graph, runner: runner, folder: folder)
-        }.value
+        await Self.check(graph: graph, runner: runner, folder: folder)
     }
 
     /// @brief Runs the dry run and, when installed, cargo audit.
@@ -30,11 +26,11 @@ extension CargoBackend {
     /// @param runner Runs cargo
     /// @param folder The manifest's folder
     /// @return What was found
-    static func check(graph: PackageGraph, runner: PackageToolRunner, folder: URL) -> PackageCheckResult {
+    static func check(graph: PackageGraph, runner: PackageToolRunner, folder: URL) async -> PackageCheckResult {
         var result = PackageCheckResult(date: Date())
         let dryRun = ["update", "--dry-run", "--verbose"]
         do {
-            let output = try runner.run(toolName, arguments: dryRun, in: folder)
+            let output = try await runner.run(toolName, arguments: dryRun, in: folder)
             if output.status == 0 {
                 result.updates = parseDryRun(output.errorText, graph: graph)
             } else {
@@ -43,13 +39,13 @@ extension CargoBackend {
         } catch {
             result.problems.append(error.localizedDescription)
         }
-        guard runner.find("cargo-audit") != nil else {
+        guard await runner.find("cargo-audit") != nil else {
             result.problems.append(PackStrings.text("Advisories weren’t checked: cargo-audit isn’t installed. Install it with “cargo install cargo-audit”.").localized)
             return result
         }
         let audit = ["audit", "--json"]
         do {
-            let output = try runner.run(toolName, arguments: audit, in: folder)
+            let output = try await runner.run(toolName, arguments: audit, in: folder)
             // l10n-exempt: a command's name
             if let object = try? PackageJSON.object(output.output, name: "cargo audit") {
                 result.advisories = parseAudit(object, graph: graph)

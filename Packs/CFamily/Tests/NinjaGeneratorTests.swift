@@ -37,7 +37,7 @@ struct NinjaGeneratorTests {
             printf '%s' '\(Self.database)'
             """
         let ninja = try fixture.writeScript("tools/ninja", body)
-        return (fixture, NinjaGenerator(executablePath: ninja.path))
+        return (fixture, NinjaGenerator(executablePath: ninja.path, io: .disk))
     }
 
     /// @brief Read the arguments recorded by the default fake ninja.
@@ -211,9 +211,7 @@ struct NinjaGeneratorTests {
     @Test func missingExecutableFails() async throws {
         let fixture = try BuildSystemFixture()
         try fixture.write("build.ninja")
-        let generator = NinjaGenerator(
-            executablePath: fixture.url("no-such-ninja").path
-        )
+        let generator = NinjaGenerator(executablePath: fixture.url("no-such-ninja").path, io: .disk)
         let error = await #expect(throws: NinjaGeneratorError.self) {
             _ = try await generator.generate(projectURL: fixture.root)
         }

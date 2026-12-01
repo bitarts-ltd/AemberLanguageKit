@@ -15,7 +15,10 @@
     workspace's entry gives the descriptors of the direct dependencies.
     A package's files are node_modules/<name> when installed there (Yarn
     1, or Yarn 2+ with the node-modules linker); Plug'n'Play keeps them
-    in zip archives, so they show none.
+    in zip archives, so they show none. Files are read through the
+    project's file system, the folders stat-ed and the installed
+    package.json files read one call each. Whether the folder uses Yarn
+    2+ is found when the graph is read, and the changes follow it.
 
     A workspace's members (package.json's "workspaces") are the
     graph's members, their dependencies looked up by their own ranges;
@@ -43,15 +46,22 @@ final class YarnBackend: PackageBackend {
         PackStrings.text("Install Yarn, with “corepack enable yarn” or from yarnpkg.com.").localized
     }
 
-    static func manifest(in folder: URL) -> URL? {
-        NodePackageManager.manifest(in: folder, for: .yarn)
+    static func manifest(in folder: URL, fileSystem: any ProjectFileSystem) async -> URL? {
+        await NodePackageManager.manifest(in: folder, for: .yarn, fileSystem: fileSystem)
     }
 
     let manifestURL: URL
+    let io: ProjectIO
     let runner: PackageToolRunner
 
-    init(manifestURL: URL, runner: PackageToolRunner) {
+    /// Whether the folder uses Yarn 2+, as the last read found; nil
+    /// before a read
+    private var foundModern: Bool?
+    private let lock = NSLock()
+
+    init(manifestURL: URL, io: ProjectIO, runner: PackageToolRunner) {
         self.manifestURL = manifestURL
+        self.io = io
         self.runner = runner
     }
 
@@ -59,16 +69,26 @@ final class YarnBackend: PackageBackend {
         [folder.appendingPathComponent("yarn.lock")]
     }
 
-    func checkTool() -> PackageToolStatus {
-        runner.find(Self.toolName).map { .available($0) } ?? .missing
+    func checkTool() async -> PackageToolStatus {
+        await runner.find(Self.toolName).map { .available($0) } ?? .missing
     }
 
-    func readGraph() throws -> PackageGraph {
-        guard let manifest = try PackageJSON.object(at: manifestURL) else {
+    func readGraph() async throws -> PackageGraph {
+        let files = await fileSystem.read([manifestURL, lockfileURLs[0]])
+        guard let data = try? files[manifestURL]?.get() else {
             throw PackageError.unreadable(manifestURL.lastPathComponent)
         }
-        let text = try? String(contentsOf: lockfileURLs[0], encoding: .utf8)
-        return Self.graph(manifest: manifest, lockText: text, folder: folder)
+        let manifest = try PackageJSON.object(data, name: manifestURL.lastPathComponent)
+        let text = (try? files[lockfileURLs[0]]?.get()).flatMap { String(data: $0, encoding: .utf8) }
+        let modern = await Self.isModern(lockText: text, manifest: manifest, folder: folder, fileSystem: fileSystem)
+        lock.withLock { foundModern = modern }
+        return await Self.graph(manifest: manifest, lockText: text, folder: folder, fileSystem: fileSystem)
+    }
+
+    /// Whether the folder uses Yarn 2+, as the last read found; Yarn 1
+    /// before a read
+    var isModern: Bool {
+        lock.withLock { foundModern } ?? false
     }
 
     func declarationLine(of dependency: PackageDependency, in manifest: String) -> Int? {
@@ -90,22 +110,36 @@ final class YarnBackend: PackageBackend {
     /// field (yarn@1 is Yarn 1), else by a .yarnrc.yml, which only Yarn
     /// 2+ reads.
     /// @param folder The folder
+    /// @param fileSystem The project's files
     /// @return true for Yarn 2+
-    static func isModern(folder: URL) -> Bool {
-        if let text = try? String(contentsOf: folder.appendingPathComponent("yarn.lock"), encoding: .utf8) {
-            return isModernLockfile(text)
+    static func isModern(folder: URL, fileSystem: any ProjectFileSystem) async -> Bool {
+        let files = await fileSystem.read([folder.appendingPathComponent("yarn.lock"), folder.appendingPathComponent("package.json")])
+        let text = (try? files[folder.appendingPathComponent("yarn.lock")]?.get()).flatMap { String(data: $0, encoding: .utf8) }
+        let manifest = (try? files[folder.appendingPathComponent("package.json")]?.get()).flatMap { try? PackageJSON.object($0, name: "package.json") }
+        return await isModern(lockText: text, manifest: manifest, folder: folder, fileSystem: fileSystem)
+    }
+
+    /// @brief Whether a folder uses Yarn 2 or later, from its lockfile
+    /// and package.json already read.
+    /// @param lockText yarn.lock's text, nil without the file
+    /// @param manifest package.json's object, nil without one
+    /// @param folder The folder, for its .yarnrc.yml
+    /// @param fileSystem The project's files
+    /// @return true for Yarn 2+
+    static func isModern(lockText: String?, manifest: [String: Any]?, folder: URL, fileSystem: any ProjectFileSystem) async -> Bool {
+        if let lockText {
+            return isModernLockfile(lockText)
         }
-        if let object = try? PackageJSON.object(at: folder.appendingPathComponent("package.json")),
-           let field = object["packageManager"] as? String, field.hasPrefix("yarn@") {
+        if let field = manifest?["packageManager"] as? String, field.hasPrefix("yarn@") {
             return !field.hasPrefix("yarn@1.")
         }
-        return FileManager.default.fileExists(atPath: folder.appendingPathComponent(".yarnrc.yml").path)
+        return await fileSystem.exists(folder.appendingPathComponent(".yarnrc.yml"))
     }
 
     // MARK: - Changes
 
     func command(for change: PackageChange, graph: PackageGraph, manifest: String, member: PackageMember?) throws -> PackageCommand {
-        try Self.command(for: change, graph: graph, modern: Self.isModern(folder: folder), member: member)
+        try Self.command(for: change, graph: graph, modern: isModern, member: member)
     }
 
     /// @brief The command for a change, for Yarn 1 or Yarn 2+.
@@ -172,13 +206,14 @@ final class YarnBackend: PackageBackend {
     /// @param manifest package.json's object
     /// @param lockText yarn.lock's text, nil without the file
     /// @param folder The project's folder, for checkouts
+    /// @param fileSystem The project's files: the members found, the
+    /// folders stat-ed and the installed package.json files read, one
+    /// call each
     /// @return The graph
-    static func graph(manifest: [String: Any], lockText: String?, folder: URL) -> PackageGraph {
+    static func graph(manifest: [String: Any], lockText: String?, folder: URL, fileSystem: any ProjectFileSystem) async -> PackageGraph {
         let rootName = manifest["name"] as? String ?? folder.lastPathComponent
         let direct = NPMBackend.dependencies(of: manifest)
-        let memberReads = PackageWorkspaces.folders(matching: PackageWorkspaces.patterns(in: manifest), in: folder).compactMap { path in
-            PackageWorkspaces.readMember(path, in: folder).map { (path: path, read: $0) }
-        }
+        let memberReads = await PackageWorkspaces.members(matching: PackageWorkspaces.patterns(in: manifest), in: folder, fileSystem: fileSystem)
         // A dependency on a sibling member is that member's package
         func memberPackage(named name: String, in lockGraph: LockGraph?) -> String? {
             memberReads.first { $0.read.name == name }.flatMap { lockGraph?.memberPackageIDs[$0.path] }
@@ -219,18 +254,27 @@ final class YarnBackend: PackageBackend {
                 lockGraph.memberPackageIDs[path] = id
             }
         }
-        let fileManager = FileManager.default
-        for index in lockGraph.packages.indices {
-            let package = lockGraph.packages[index]
+        // A folder package's checkout is its folder; another's only the
+        // copy hoisted to the top, when it is this version
+        var targets: [Int: URL] = [:]
+        var tops: [Int: URL] = [:]
+        for (index, package) in lockGraph.packages.enumerated() {
             if case .path(let path) = package.source {
-                let target = folder.appendingPathComponent(path).standardizedFileURL
-                lockGraph.packages[index].checkout = fileManager.fileExists(atPath: target.path) ? target : nil
-                continue
+                targets[index] = folder.appendingPathComponent(path).standardizedFileURL
+            } else {
+                tops[index] = folder.appendingPathComponent("node_modules").appendingPathComponent(package.name)
             }
-            // Only the copy hoisted to the top, when it is this version
-            let top = folder.appendingPathComponent("node_modules").appendingPathComponent(package.name)
-            let installed = (try? PackageJSON.object(at: top.appendingPathComponent("package.json")))?["version"] as? String
-            if installed != nil, installed == package.version {
+        }
+        let existing = await PackageWorkspaces.existing(Array(targets.values), fileSystem: fileSystem)
+        let topManifests = Array(Set(tops.values.map { $0.appendingPathComponent("package.json") }))
+        let installed = topManifests.isEmpty ? [:] : await fileSystem.read(topManifests)
+        for (index, target) in targets {
+            lockGraph.packages[index].checkout = existing.contains(target) ? target : nil
+        }
+        for (index, top) in tops {
+            let url = top.appendingPathComponent("package.json")
+            let version = (try? installed[url]?.get()).flatMap { try? PackageJSON.object($0, name: url.lastPathComponent) }?["version"] as? String
+            if version != nil, version == lockGraph.packages[index].version {
                 lockGraph.packages[index].checkout = top
             }
         }

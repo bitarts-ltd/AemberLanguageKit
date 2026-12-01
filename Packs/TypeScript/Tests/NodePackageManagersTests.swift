@@ -31,12 +31,12 @@ struct NodePackageManagersTests {
         try fixtures.object("node-package.json")
     }
 
-    static func pnpmGraph(_ fixture: String = "pnpm-lock-v9.yaml", folder: URL = folder) throws -> PackageGraph {
-        PNPMBackend.graph(manifest: try manifest(), lock: LockfileText.parse(try fixtures.text(fixture)), folder: folder)
+    static func pnpmGraph(_ fixture: String = "pnpm-lock-v9.yaml", folder: URL = folder) async throws -> PackageGraph {
+        await PNPMBackend.graph(manifest: try manifest(), lock: LockfileText.parse(try fixtures.text(fixture)), folder: folder, fileSystem: DiskProjectFileSystem())
     }
 
-    static func yarnGraph(_ fixture: String, folder: URL = folder) throws -> PackageGraph {
-        YarnBackend.graph(manifest: try manifest(), lockText: try fixtures.text(fixture), folder: folder)
+    static func yarnGraph(_ fixture: String, folder: URL = folder) async throws -> PackageGraph {
+        await YarnBackend.graph(manifest: try manifest(), lockText: try fixtures.text(fixture), folder: folder, fileSystem: DiskProjectFileSystem())
     }
 
     // MARK: - Lockfile Text
@@ -117,44 +117,48 @@ struct NodePackageManagersTests {
 
     // MARK: - Which Tool
 
-    @Test func choosesTheToolForAPackageJSON() throws {
+    @Test func choosesTheToolForAPackageJSON() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
-        #expect(NodePackageManager.detect(in: temp.url) == nil)
+        #expect(await NodePackageManager.detect(in: temp.url, fileSystem: DiskProjectFileSystem()) == nil)
         try temp.write("package.json", "{}")
-        #expect(NodePackageManager.detect(in: temp.url) == .npm)
+        #expect(await NodePackageManager.detect(in: temp.url, fileSystem: DiskProjectFileSystem()) == .npm)
         try temp.write("yarn.lock", "")
-        #expect(NodePackageManager.detect(in: temp.url) == .yarn)
+        #expect(await NodePackageManager.detect(in: temp.url, fileSystem: DiskProjectFileSystem()) == .yarn)
         try temp.write("pnpm-lock.yaml", "")
-        #expect(NodePackageManager.detect(in: temp.url) == .pnpm)
+        #expect(await NodePackageManager.detect(in: temp.url, fileSystem: DiskProjectFileSystem()) == .pnpm)
         // The packageManager field wins over the lockfiles
         try temp.write("package.json", #"{"packageManager": "npm@10.9.0"}"#)
-        #expect(NodePackageManager.detect(in: temp.url) == .npm)
+        #expect(await NodePackageManager.detect(in: temp.url, fileSystem: DiskProjectFileSystem()) == .npm)
         try temp.write("package.json", #"{"packageManager": "bun@1.1.0"}"#)
-        #expect(NodePackageManager.detect(in: temp.url) == .pnpm)
+        #expect(await NodePackageManager.detect(in: temp.url, fileSystem: DiskProjectFileSystem()) == .pnpm)
         #expect(NodePackageManager.fromField("yarn@4.5.3+sha512.abc") == .yarn)
 
         // Only the chosen one finds a manifest
         let backends: [PackageBackend.Type] = [NPMBackend.self, PNPMBackend.self, YarnBackend.self]
-        #expect(backends.filter { $0.manifest(in: temp.url) != nil }.map { $0.identifier } == ["pnpm"])
+        var found: [String] = []
+        for backend in backends where await backend.manifest(in: temp.url, fileSystem: DiskProjectFileSystem()) != nil {
+            found.append(backend.identifier)
+        }
+        #expect(found == ["pnpm"])
         #expect(PNPMBackend.packageFileNames.contains("pnpm-lock.yaml"))
         #expect(YarnBackend.packageFileNames.contains("yarn.lock"))
     }
 
-    @Test func tellsYarnVersionsApart() throws {
+    @Test func tellsYarnVersionsApart() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         try temp.write("package.json", "{}")
-        #expect(!YarnBackend.isModern(folder: temp.url))
+        #expect(!(await YarnBackend.isModern(folder: temp.url, fileSystem: DiskProjectFileSystem())))
         try temp.write(".yarnrc.yml", "nodeLinker: node-modules\n")
-        #expect(YarnBackend.isModern(folder: temp.url))
+        #expect(await YarnBackend.isModern(folder: temp.url, fileSystem: DiskProjectFileSystem()))
         try temp.write("package.json", #"{"packageManager": "yarn@1.22.22"}"#)
-        #expect(!YarnBackend.isModern(folder: temp.url))
+        #expect(!(await YarnBackend.isModern(folder: temp.url, fileSystem: DiskProjectFileSystem())))
         // The lockfile wins
         try temp.write("yarn.lock", try fixtures.text("yarn-lock-berry.lock"))
-        #expect(YarnBackend.isModern(folder: temp.url))
+        #expect(await YarnBackend.isModern(folder: temp.url, fileSystem: DiskProjectFileSystem()))
         try temp.write("yarn.lock", try fixtures.text("yarn-lock-v1.lock"))
-        #expect(!YarnBackend.isModern(folder: temp.url))
+        #expect(!(await YarnBackend.isModern(folder: temp.url, fileSystem: DiskProjectFileSystem())))
     }
 
     @Test func pathRequirements() {
@@ -167,8 +171,8 @@ struct NodePackageManagersTests {
 
     // MARK: - pnpm
 
-    @Test func pnpm9Graph() throws {
-        let graph = try Self.pnpmGraph()
+    @Test func pnpm9Graph() async throws {
+        let graph = try await Self.pnpmGraph()
         #expect(graph.rootName == "fixture-app")
         #expect(graph.isResolved)
         #expect(graph.dependencies.map(\.name) == ["chalk", "localkit", "lodash", "react", "react-dom", "@types/node", "is-number"])
@@ -193,9 +197,9 @@ struct NodePackageManagersTests {
         #expect(graph.indirectPackages.map(\.name) == ["ansi-styles", "color-convert", "color-name", "has-flag", "js-tokens", "loose-envify", "scheduler", "supports-color", "undici-types"])
     }
 
-    @Test func pnpm6GraphMatchesPnpm9() throws {
-        let old = try Self.pnpmGraph("pnpm-lock-v6.yaml")
-        let new = try Self.pnpmGraph()
+    @Test func pnpm6GraphMatchesPnpm9() async throws {
+        let old = try await Self.pnpmGraph("pnpm-lock-v6.yaml")
+        let new = try await Self.pnpmGraph()
         #expect(old.dependencies.map(\.resolvedID) == [
             "/chalk@4.1.2", "file:localkit", "/lodash@4.17.15", "/react@18.3.1",
             "/react-dom@18.3.1(react@18.3.1)", "/@types/node@20.19.43", "/is-number@7.0.0",
@@ -218,13 +222,20 @@ struct NodePackageManagersTests {
         #expect(PNPMBackend.storeFolderName(of: "localkit@file:localkit") == "localkit@file+localkit")
     }
 
-    @Test func pnpmCheckoutsAndLinks() throws {
+    @Test func pnpmCheckoutsAndLinks() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         try temp.write("node_modules/.pnpm/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json", "{}")
         try temp.write("node_modules/lodash/package.json", "{}")
         try temp.write("localkit/package.json", #"{"version": "0.1.0"}"#)
-        let graph = try Self.pnpmGraph(folder: temp.url)
+        let fileSystem = DiskProjectFileSystem()
+        let graph = await PNPMBackend.graph(manifest: try Self.manifest(), lock: LockfileText.parse(try fixtures.text("pnpm-lock-v9.yaml")), folder: temp.url, fileSystem: fileSystem)
+        // Every checkout stat-ed in one call, every folder's package.json
+        // read in one
+        #expect(fileSystem.calls("infos") == 1)
+        #expect(fileSystem.calls("info") == 0)
+        #expect(fileSystem.calls("reads") == 1)
+        #expect(fileSystem.calls("read") == 0)
         #expect(graph.package("react-dom@18.3.1(react@18.3.1)")?.checkout == temp.url.appendingPathComponent("node_modules/.pnpm/react-dom@18.3.1_react@18.3.1/node_modules/react-dom"))
         // A direct package falls back to its link at the top
         #expect(graph.package("lodash@4.17.15")?.checkout == temp.url.appendingPathComponent("node_modules/lodash"))
@@ -233,21 +244,21 @@ struct NodePackageManagersTests {
 
         // pnpm add of a folder writes link:
         let lock = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      kit:\n        specifier: link:kit\n        version: link:kit\n"
-        let linked = PNPMBackend.graph(manifest: ["dependencies": ["kit": "link:kit"]], lock: LockfileText.parse(lock), folder: temp.url)
+        let linked = await PNPMBackend.graph(manifest: ["dependencies": ["kit": "link:kit"]], lock: LockfileText.parse(lock), folder: temp.url, fileSystem: DiskProjectFileSystem())
         #expect(linked.dependencies.first?.rule == .path("kit"))
         #expect(linked.dependencies.first?.resolvedID == "kit@link:kit")
         #expect(linked.package("kit@link:kit")?.source == .path("kit"))
     }
 
-    @Test func pnpmWithoutALockfile() throws {
-        let graph = PNPMBackend.graph(manifest: try Self.manifest(), lock: nil, folder: Self.folder)
+    @Test func pnpmWithoutALockfile() async throws {
+        let graph = await PNPMBackend.graph(manifest: try Self.manifest(), lock: nil, folder: Self.folder, fileSystem: DiskProjectFileSystem())
         #expect(!graph.isResolved)
         #expect(graph.dependencies.allSatisfy { $0.resolvedID == nil })
     }
 
-    @Test func pnpmCommands() throws {
-        let backend = PNPMBackend(manifestURL: Self.folder.appendingPathComponent("package.json"), runner: FakePackageToolRunner())
-        let graph = try Self.pnpmGraph()
+    @Test func pnpmCommands() async throws {
+        let backend = PNPMBackend(manifestURL: Self.folder.appendingPathComponent("package.json"), io: .disk, runner: FakePackageToolRunner())
+        let graph = try await Self.pnpmGraph()
         func run(_ change: PackageChange) throws -> [[String]] {
             try backend.command(for: change, graph: graph, manifest: "").steps.map { [$0.executable] + $0.arguments }
         }
@@ -266,8 +277,8 @@ struct NodePackageManagersTests {
 
     // MARK: - Yarn
 
-    @Test func yarnClassicGraph() throws {
-        let graph = try Self.yarnGraph("yarn-lock-v1.lock")
+    @Test func yarnClassicGraph() async throws {
+        let graph = try await Self.yarnGraph("yarn-lock-v1.lock")
         #expect(graph.isResolved)
         #expect(graph.dependencies.map(\.resolvedID) == [
             "chalk@4.1.2", "localkit@0.1.0", "lodash@4.17.15", "react@18.3.1",
@@ -283,8 +294,8 @@ struct NodePackageManagersTests {
         #expect(graph.packages.count == 16)
     }
 
-    @Test func yarnModernGraph() throws {
-        let graph = try Self.yarnGraph("yarn-lock-berry.lock")
+    @Test func yarnModernGraph() async throws {
+        let graph = try await Self.yarnGraph("yarn-lock-berry.lock")
         let local = try #require(graph.dependency(named: "localkit")?.resolvedID)
         #expect(local.hasPrefix("localkit@file:./localkit#"))
         #expect(graph.dependencies.map(\.resolvedID) == [
@@ -301,23 +312,23 @@ struct NodePackageManagersTests {
         #expect(graph.packages.count == 16)
     }
 
-    @Test func yarnCheckoutsOnlyForTheVersionInstalled() throws {
+    @Test func yarnCheckoutsOnlyForTheVersionInstalled() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         try temp.write("node_modules/chalk/package.json", #"{"version": "4.1.2"}"#)
         try temp.write("node_modules/lodash/package.json", #"{"version": "4.17.21"}"#)
         try temp.write("localkit/package.json", "{}")
-        let graph = try Self.yarnGraph("yarn-lock-v1.lock", folder: temp.url)
+        let graph = try await Self.yarnGraph("yarn-lock-v1.lock", folder: temp.url)
         #expect(graph.package("chalk@4.1.2")?.checkout == temp.url.appendingPathComponent("node_modules/chalk"))
         #expect(graph.package("lodash@4.17.15")?.checkout == nil)
         #expect(graph.package("react@18.3.1")?.checkout == nil)
         #expect(graph.package("localkit@0.1.0")?.checkout == temp.url.appendingPathComponent("localkit"))
-        let none = YarnBackend.graph(manifest: try Self.manifest(), lockText: nil, folder: temp.url)
+        let none = await YarnBackend.graph(manifest: try Self.manifest(), lockText: nil, folder: temp.url, fileSystem: DiskProjectFileSystem())
         #expect(!none.isResolved)
     }
 
-    @Test func yarnCommands() throws {
-        let graph = try Self.yarnGraph("yarn-lock-v1.lock")
+    @Test func yarnCommands() async throws {
+        let graph = try await Self.yarnGraph("yarn-lock-v1.lock")
         func run(_ change: PackageChange, modern: Bool) throws -> [[String]] {
             try YarnBackend.command(for: change, graph: graph, modern: modern).steps.map { [$0.executable] + $0.arguments }
         }
@@ -339,25 +350,31 @@ struct NodePackageManagersTests {
         #expect(try run(.update(names: ["chalk", "react"]), modern: true) == [["yarn", "up", "-R", "chalk", "react"]])
     }
 
-    @Test func readGraphRunsNoTool() throws {
+    @Test func readGraphRunsNoTool() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         let manifest = try temp.write("package.json", try fixtures.text("node-package.json"))
         try temp.write("pnpm-lock.yaml", try fixtures.text("pnpm-lock-v9.yaml"))
         let runner = FakePackageToolRunner()
-        #expect(try PNPMBackend(manifestURL: manifest, runner: runner).readGraph().packages.count == 16)
+        #expect(try await PNPMBackend(manifestURL: manifest, io: .disk, runner: runner).readGraph().packages.count == 16)
         try temp.write("yarn.lock", try fixtures.text("yarn-lock-berry.lock"))
-        #expect(try YarnBackend(manifestURL: manifest, runner: runner).readGraph().packages.count == 16)
+        #expect(try await YarnBackend(manifestURL: manifest, io: .disk, runner: runner).readGraph().packages.count == 16)
         #expect(runner.commands.isEmpty)
-        #expect(PNPMBackend(manifestURL: manifest, runner: runner).checkTool() == .missing)
+        // The read finds Yarn 2+, and changes follow it
+        let yarn = YarnBackend(manifestURL: manifest, io: .disk, runner: runner)
+        #expect(!yarn.isModern)
+        let graph = try await yarn.readGraph()
+        #expect(yarn.isModern)
+        #expect(try yarn.command(for: .update(names: []), graph: graph, manifest: "").steps.first?.arguments == ["up", "-R", "*"])
+        #expect(await PNPMBackend(manifestURL: manifest, io: .disk, runner: runner).checkTool() == .missing)
         runner.installed.insert("pnpm")
-        #expect(PNPMBackend(manifestURL: manifest, runner: runner).checkTool() == .available(URL(fileURLWithPath: "/usr/bin/pnpm")))
+        #expect(await PNPMBackend(manifestURL: manifest, io: .disk, runner: runner).checkTool() == .available(URL(fileURLWithPath: "/usr/bin/pnpm")))
     }
 
     // MARK: - Audits
 
-    @Test func pnpmAudit() throws {
-        let graph = try Self.pnpmGraph()
+    @Test func pnpmAudit() async throws {
+        let graph = try await Self.pnpmGraph()
         let advisories = try #require(PNPMBackend.parseAudit(try fixtures.object("pnpm-audit.json"), graph: graph))
         #expect(advisories.count == 5)
         #expect(Set(advisories.map(\.packageID)) == ["lodash@4.17.15"])
@@ -370,24 +387,24 @@ struct NodePackageManagersTests {
         let runner = FakePackageToolRunner()
         runner.installed.insert("pnpm")
         runner.answer("pnpm audit --json", with: try fixtures.data("pnpm-audit.json"), status: 1)
-        let audit = PNPMBackend.audit(graph: graph, runner: runner, folder: Self.folder)
+        let audit = await PNPMBackend.audit(graph: graph, runner: runner, folder: Self.folder)
         #expect(audit.advisories.count == 5)
         #expect(audit.problem == nil)
         runner.answer("pnpm audit --json", with: Data("ERR_PNPM_AUDIT_NO_LOCKFILE".utf8), status: 1, error: "No pnpm-lock.yaml found")
-        let failed = PNPMBackend.audit(graph: graph, runner: runner, folder: Self.folder)
+        let failed = await PNPMBackend.audit(graph: graph, runner: runner, folder: Self.folder)
         #expect(failed.advisories.isEmpty)
         #expect(failed.problem == "No pnpm-lock.yaml found")
     }
 
-    @Test func yarnAudits() throws {
-        let classic = try Self.yarnGraph("yarn-lock-v1.lock")
+    @Test func yarnAudits() async throws {
+        let classic = try await Self.yarnGraph("yarn-lock-v1.lock")
         let output = PackageToolResult(status: 12, output: try fixtures.data("yarn-audit-v1.ndjson"), errorText: "")
         let advisories = try #require(YarnBackend.parseAudit(output, modern: false, graph: classic))
         #expect(advisories.count == 5)
         #expect(Set(advisories.map(\.packageID)) == ["lodash@4.17.15"])
         #expect(advisories.first?.identifier == "GHSA-35jh-r3h4-6jhm")
 
-        let modern = try Self.yarnGraph("yarn-lock-berry.lock")
+        let modern = try await Self.yarnGraph("yarn-lock-berry.lock")
         let modernOutput = PackageToolResult(status: 1, output: try fixtures.data("yarn-audit-berry.ndjson"), errorText: "")
         let found = try #require(YarnBackend.parseAudit(modernOutput, modern: true, graph: modern))
         #expect(found.count == 5)
@@ -406,11 +423,11 @@ struct NodePackageManagersTests {
         #expect(YarnBackend.auditArguments(modern: false) == ["audit", "--json"])
     }
 
-    @Test func checksAskTheRegistryForDirectDependencies() throws {
-        let names = NodePackageChecks.checkedPackages(in: try Self.pnpmGraph()).map(\.name)
+    @Test func checksAskTheRegistryForDirectDependencies() async throws {
+        let names = NodePackageChecks.checkedPackages(in: try await Self.pnpmGraph()).map(\.name)
         // localkit is a folder, not from the registry
         #expect(names == ["chalk", "lodash", "react", "react-dom", "@types/node", "is-number"])
-        #expect(NodePackageChecks.checkedPackages(in: try Self.yarnGraph("yarn-lock-berry.lock")).count == 6)
+        #expect(NodePackageChecks.checkedPackages(in: try await Self.yarnGraph("yarn-lock-berry.lock")).count == 6)
     }
 
     @Test func addPanelAndUpdatesTreatThemAsNPM() {

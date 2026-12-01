@@ -5,9 +5,10 @@
     Copyright © 2026 BitArts, Ltd (warren@bitarts.us). MIT License: see LICENSE.
     @brief Check for Updates for npm, pnpm and Yarn
     @details
-    - npm asks the registry (the project's or user's .npmrc, else
-      registry.npmjs.org) for each direct dependency's versions,
-      compares them with package-lock.json, and matches its range
+    - npm asks the registry (the project's or, on the project's host,
+      the user's .npmrc, else registry.npmjs.org) for each direct
+      dependency's versions, compares them with package-lock.json, and
+      matches its range
       (NPMVersionRange); `npm outdated` would need node_modules
       installed. `npm audit --json` gives the advisories.
     - pnpm and Yarn ask the registries as npm does, with their own
@@ -35,17 +36,17 @@ struct NPMRegistryConfiguration: Equatable {
     var scoped: [String: URL] = [:]
 
     /// @brief The configuration for a project: its .npmrc's entries
-    /// over the user's.
+    /// over the user's, both read on the project's host in one call.
     /// @param folder The project's folder
-    /// @param home The user's home folder
+    /// @param io The project's I/O; the user is the host's
     /// @return The configuration
-    static func load(
-        for folder: URL,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> NPMRegistryConfiguration {
+    static func load(for folder: URL, io: ProjectIO) async -> NPMRegistryConfiguration {
+        let home = await io.processHost.homeDirectory()
+        let files = (home.map { [$0.appendingPathComponent(".npmrc")] } ?? []) + [folder.appendingPathComponent(".npmrc")]
+        let read = await io.fileSystem.read(files)
         var configuration = NPMRegistryConfiguration()
-        for file in [home.appendingPathComponent(".npmrc"), folder.appendingPathComponent(".npmrc")] {
-            if let text = try? String(contentsOf: file, encoding: .utf8) {
+        for file in files {
+            if let data = try? read[file]?.get(), let text = String(data: data, encoding: .utf8) {
                 configuration.read(text)
             }
         }
@@ -88,13 +89,7 @@ struct NPMRegistryConfiguration: Equatable {
 extension NPMBackend {
 
     func check(graph: PackageGraph, http: PackageHTTP) async -> PackageCheckResult {
-        await Self.check(
-            graph: graph,
-            registries: NPMRegistryConfiguration.load(for: folder),
-            http: http,
-            runner: runner,
-            folder: folder
-        )
+        await Self.check(graph: graph, registries: NPMRegistryConfiguration.load(for: folder, io: io), http: http, runner: runner, folder: folder)
     }
 
     /// @brief Asks the registries for the direct dependencies'
@@ -113,7 +108,7 @@ extension NPMBackend {
         folder: URL
     ) async -> PackageCheckResult {
         await NodePackageChecks.check(graph: graph, registries: registries, http: http) {
-            audit(graph: graph, runner: runner, folder: folder)
+            await audit(graph: graph, runner: runner, folder: folder)
         }
     }
 
@@ -130,8 +125,8 @@ extension NPMBackend {
     /// @param runner Runs npm
     /// @param folder The manifest's folder
     /// @return The advisories, and why there are none when it failed
-    static func audit(graph: PackageGraph, runner: PackageToolRunner, folder: URL) -> (advisories: [PackageAdvisory], problem: String?) {
-        NodePackageChecks.audit(tool: toolName, arguments: ["audit", "--json"], runner: runner, folder: folder) { output in
+    static func audit(graph: PackageGraph, runner: PackageToolRunner, folder: URL) async -> (advisories: [PackageAdvisory], problem: String?) {
+        await NodePackageChecks.audit(tool: toolName, arguments: ["audit", "--json"], runner: runner, folder: folder) { output in
             // l10n-exempt: a command's name
             guard let object = try? PackageJSON.object(output.output, name: "npm audit") else { return nil }
             if let error = object["error"] as? [String: Any] {
@@ -159,14 +154,9 @@ enum NodePackageChecks {
     /// @param graph The graph
     /// @param registries The registries to ask
     /// @param http The client
-    /// @param audit Runs the tool's audit (blocking; run detached)
+    /// @param audit Runs the tool's audit
     /// @return What was found
-    static func check(
-        graph: PackageGraph,
-        registries: NPMRegistryConfiguration,
-        http: PackageHTTP,
-        audit: @escaping @Sendable () -> (advisories: [PackageAdvisory], problem: String?)
-    ) async -> PackageCheckResult {
+    static func check(graph: PackageGraph, registries: NPMRegistryConfiguration, http: PackageHTTP, audit: @escaping @Sendable () async -> (advisories: [PackageAdvisory], problem: String?)) async -> PackageCheckResult {
         let found = await PackageCheckRunner.updates(of: checkedPackages(in: graph), in: graph) { package in
             let name = graph.dependencies.first { $0.resolvedID == package.id }?.name ?? package.name
             let source = NPMRegistrySearch(baseURL: registries.registry(for: name), http: http)
@@ -178,9 +168,7 @@ enum NodePackageChecks {
         if let problem = PackageCheckRunner.failedProblem(found.failed, format: PackStrings.text("Couldn’t list the versions of %@.").localized) {
             result.problems.append(problem)
         }
-        let audited = await Task.detached { () -> (advisories: [PackageAdvisory], problem: String?) in
-            audit()
-        }.value
+        let audited = await audit()
         result.advisories = audited.advisories
         if let problem = audited.problem {
             result.problems.append(problem)
@@ -205,10 +193,10 @@ enum NodePackageChecks {
         runner: PackageToolRunner,
         folder: URL,
         parse: (PackageToolResult) -> AuditOutcome?
-    ) -> (advisories: [PackageAdvisory], problem: String?) {
+    ) async -> (advisories: [PackageAdvisory], problem: String?) {
         let command = ([tool] + arguments).joined(separator: " ")
         do {
-            let output = try runner.run(tool, arguments: arguments, in: folder)
+            let output = try await runner.run(tool, arguments: arguments, in: folder)
             switch parse(output) {
             case .success(let advisories)?:
                 return (advisories, nil)
@@ -352,8 +340,8 @@ extension PNPMBackend {
     func check(graph: PackageGraph, http: PackageHTTP) async -> PackageCheckResult {
         let runner = runner
         let folder = folder
-        return await NodePackageChecks.check(graph: graph, registries: NPMRegistryConfiguration.load(for: folder), http: http) {
-            Self.audit(graph: graph, runner: runner, folder: folder)
+        return await NodePackageChecks.check(graph: graph, registries: NPMRegistryConfiguration.load(for: folder, io: io), http: http) {
+            await Self.audit(graph: graph, runner: runner, folder: folder)
         }
     }
 
@@ -362,8 +350,8 @@ extension PNPMBackend {
     /// @param runner Runs pnpm
     /// @param folder The manifest's folder
     /// @return The advisories, and why there are none when it failed
-    static func audit(graph: PackageGraph, runner: PackageToolRunner, folder: URL) -> (advisories: [PackageAdvisory], problem: String?) {
-        NodePackageChecks.audit(tool: toolName, arguments: ["audit", "--json"], runner: runner, folder: folder) { output in
+    static func audit(graph: PackageGraph, runner: PackageToolRunner, folder: URL) async -> (advisories: [PackageAdvisory], problem: String?) {
+        await NodePackageChecks.audit(tool: toolName, arguments: ["audit", "--json"], runner: runner, folder: folder) { output in
             // l10n-exempt: a command's name
             guard let object = try? PackageJSON.object(output.output, name: "pnpm audit") else { return nil }
             if let error = object["error"] as? [String: Any] {
@@ -391,9 +379,9 @@ extension YarnBackend {
     func check(graph: PackageGraph, http: PackageHTTP) async -> PackageCheckResult {
         let runner = runner
         let folder = folder
-        let modern = Self.isModern(folder: folder)
-        return await NodePackageChecks.check(graph: graph, registries: NPMRegistryConfiguration.load(for: folder), http: http) {
-            Self.audit(graph: graph, modern: modern, runner: runner, folder: folder)
+        let modern = await Self.isModern(folder: folder, fileSystem: fileSystem)
+        return await NodePackageChecks.check(graph: graph, registries: NPMRegistryConfiguration.load(for: folder, io: io), http: http) {
+            await Self.audit(graph: graph, modern: modern, runner: runner, folder: folder)
         }
     }
 
@@ -411,8 +399,8 @@ extension YarnBackend {
     /// @param runner Runs yarn
     /// @param folder The manifest's folder
     /// @return The advisories, and why there are none when it failed
-    static func audit(graph: PackageGraph, modern: Bool, runner: PackageToolRunner, folder: URL) -> (advisories: [PackageAdvisory], problem: String?) {
-        NodePackageChecks.audit(tool: toolName, arguments: auditArguments(modern: modern), runner: runner, folder: folder) { output in
+    static func audit(graph: PackageGraph, modern: Bool, runner: PackageToolRunner, folder: URL) async -> (advisories: [PackageAdvisory], problem: String?) {
+        await NodePackageChecks.audit(tool: toolName, arguments: auditArguments(modern: modern), runner: runner, folder: folder) { output in
             parseAudit(output, modern: modern, graph: graph).map { .success($0) }
         }
     }

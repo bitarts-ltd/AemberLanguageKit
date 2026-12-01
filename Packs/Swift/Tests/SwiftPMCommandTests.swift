@@ -29,7 +29,7 @@ struct SwiftPMCommandTests {
     }
 
     private var swift: SwiftPMBackend {
-        SwiftPMBackend(manifestURL: root.appendingPathComponent("Package.swift"), runner: runner)
+        SwiftPMBackend(manifestURL: root.appendingPathComponent("Package.swift"), io: .disk, runner: runner)
     }
 
     private let swiftManifest = """

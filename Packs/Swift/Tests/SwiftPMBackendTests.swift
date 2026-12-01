@@ -143,40 +143,58 @@ struct SwiftPMBackendTests {
         #expect(!SwiftPMBackend.graph(dump: forms, pins: nil, tree: nil, checkouts: URL(fileURLWithPath: "/nonexistent")).isResolved)
     }
 
-    @Test func readGraphRunsShowDependenciesOnlyOnceResolved() throws {
+    @Test func readGraphRunsShowDependenciesOnlyOnceResolved() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         let manifest = try temp.write("Package.swift", "// swift-tools-version: 6.0\n")
         let runner = FakePackageToolRunner()
         runner.answer("swift package dump-package", with: try fixtures.data("swiftpm-dump-app.json"))
         runner.answer("swift package show-dependencies --format json", with: try fixtures.data("swiftpm-show-dependencies.json"))
-        let backend = SwiftPMBackend(manifestURL: manifest, runner: runner)
+        let backend = SwiftPMBackend(manifestURL: manifest, io: .disk, runner: runner)
 
-        let before = try backend.readGraph()
+        let before = try await backend.readGraph()
         #expect(!before.hasEdges)
         #expect(runner.commands.map(\.line) == ["swift package dump-package"])
         #expect(runner.commands.first?.folder.standardizedFileURL.path == temp.url.standardizedFileURL.path)
 
         try temp.write(".build/workspace-state.json", "{}")
-        let after = try backend.readGraph()
+        let after = try await backend.readGraph()
         #expect(after.hasEdges)
         #expect(runner.commands.map(\.line).last == "swift package show-dependencies --format json")
     }
 
-    @Test func readGraphReportsTheTool() throws {
+    @Test func readGraphReadsPinsAndCheckoutsThroughTheFileSystem() async throws {
+        let temp = try PackageTempFolder()
+        defer { temp.remove() }
+        let manifest = try temp.write("Package.swift", "// swift-tools-version: 6.0\n")
+        try temp.write("Package.resolved", try fixtures.text("swiftpm-resolved-forms.json"))
+        try temp.write(".build/checkouts/swift-collections/Package.swift", "")
+        let runner = FakePackageToolRunner()
+        runner.answer("swift package dump-package", with: try fixtures.data("swiftpm-dump-forms.json"))
+        let files = DiskProjectFileSystem()
+        let backend = SwiftPMBackend(manifestURL: manifest, io: ProjectIO(fileSystem: files, processHost: DiskProcessHost()), runner: runner)
+
+        let graph = try await backend.readGraph()
+        #expect(graph.package("swift-collections")?.checkout?.lastPathComponent == "swift-collections")
+        #expect(graph.package("swift-algorithms")?.checkout == nil)
+        #expect(files.calls("read") == 1)
+        #expect(files.calls("contentsOfDirectory") == 1)
+    }
+
+    @Test func readGraphReportsTheTool() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         let manifest = try temp.write("Package.swift", "")
         let runner = FakePackageToolRunner()
         runner.answer("swift package dump-package", with: Data(), status: 1, error: "error: manifest parse error\n")
-        let backend = SwiftPMBackend(manifestURL: manifest, runner: runner)
-        #expect(throws: PackageError.toolFailed(command: "swift package dump-package", message: "error: manifest parse error\n")) {
-            try backend.readGraph()
+        let backend = SwiftPMBackend(manifestURL: manifest, io: .disk, runner: runner)
+        await #expect(throws: PackageError.toolFailed(command: "swift package dump-package", message: "error: manifest parse error\n")) {
+            try await backend.readGraph()
         }
         runner.installed = []
-        #expect(backend.checkTool() == .missing)
-        #expect(throws: PackageError.toolMissing("swift")) {
-            try backend.readGraph()
+        #expect(await backend.checkTool() == .missing)
+        await #expect(throws: PackageError.toolMissing("swift")) {
+            try await backend.readGraph()
         }
     }
 

@@ -33,7 +33,7 @@ struct CargoCommandTests {
     // MARK: - Cargo
 
     private var cargo: CargoBackend {
-        CargoBackend(manifestURL: root.appendingPathComponent("Cargo.toml"), runner: runner)
+        CargoBackend(manifestURL: root.appendingPathComponent("Cargo.toml"), io: .disk, runner: runner)
     }
 
     private var cargoGraph: PackageGraph {

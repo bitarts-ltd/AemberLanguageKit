@@ -16,6 +16,9 @@
       folder with its xcode environment (`.aember/xcode-env`). The
       scheme named like the workspace or project, else the first
       listed.
+
+    The folder is listed and xcodebuild run through the project's I/O,
+    so both happen where the project is.
 */
 
 import Foundation
@@ -27,23 +30,27 @@ struct XcodeProjectLookup {
     /// Path to the xcodebuild executable that lists schemes
     var xcodebuildPath: String
 
+    /// The project's I/O, where xcodebuild runs
+    var io: ProjectIO
+
     /// @brief Create a lookup.
     /// @param xcodebuildPath Path to xcodebuild, replaceable in tests
+    /// @param io The project's I/O
     /// @return Nothing
-    init(xcodebuildPath: String = "/usr/bin/xcodebuild") {
+    init(xcodebuildPath: String = "/usr/bin/xcodebuild", io: ProjectIO) {
         self.xcodebuildPath = xcodebuildPath
+        self.io = io
     }
 
     // MARK: - Bundles
 
     /// @brief The workspace and project bundles in a folder.
     /// @param root The project folder
+    /// @param fileSystem The project's files
     /// @return The preferred workspace and the preferred project, each
     /// nil when the folder has none (both nil when it can't be read)
-    static func bundles(in root: URL) -> (workspace: String?, project: String?) {
-        let names = (try? FileManager.default.contentsOfDirectory(
-            atPath: root.path
-        )) ?? []
+    static func bundles(in root: URL, fileSystem: any ProjectFileSystem) async -> (workspace: String?, project: String?) {
+        let names = ((try? await fileSystem.contentsOfDirectory(at: root)) ?? []).map(\.name)
         let folder = root.lastPathComponent
         return (
             preferredBundle(names, withExtension: "xcworkspace", folder: folder),
@@ -53,10 +60,11 @@ struct XcodeProjectLookup {
 
     /// @brief The one bundle to build in a folder.
     /// @param root The project folder
+    /// @param fileSystem The project's files
     /// @return The preferred workspace with project nil, else the
     /// preferred project with workspace nil; nil when there is neither
-    static func container(in root: URL) -> (workspace: String?, project: String?)? {
-        let found = bundles(in: root)
+    static func container(in root: URL, fileSystem: any ProjectFileSystem) async -> (workspace: String?, project: String?)? {
+        let found = await bundles(in: root, fileSystem: fileSystem)
         if let workspace = found.workspace {
             return (workspace, nil)
         }
@@ -92,50 +100,33 @@ struct XcodeProjectLookup {
     /// @param workspace The workspace's name, if building one
     /// @param project The project's name, used when workspace is nil
     /// @return The preferred scheme, nil when xcodebuild lists none
-    func scheme(in root: URL, workspace: String?, project: String?) -> String? {
-        let container = (workspace ?? project).map {
-            ($0 as NSString).deletingPathExtension
-        }
-        return Self.preferredScheme(
-            schemes(in: root, workspace: workspace, project: project),
-            named: container
-        )
+    func scheme(in root: URL, workspace: String?, project: String?) async -> String? {
+        let container = (workspace ?? project).map { ($0 as NSString).deletingPathExtension }
+        return Self.preferredScheme(await schemes(in: root, workspace: workspace, project: project), named: container)
     }
 
     /// @brief Lists a workspace's or project's schemes with
     /// `xcodebuild -list -json`.
     /// @detail
-    /// Blocks while xcodebuild runs; call it off the main thread.
+    /// Runs xcodebuild on the project's host, with the project's xcode
+    /// environment.
     /// @param root The project folder, where xcodebuild runs
     /// @param workspace The workspace's name, if listing one
     /// @param project The project's name, used when workspace is nil
     /// @return The schemes, empty when listing fails
-    func schemes(in root: URL, workspace: String?, project: String?) -> [String] {
+    func schemes(in root: URL, workspace: String?, project: String?) async -> [String] {
         var arguments = ["-list", "-json"]
         if let workspace {
             arguments += ["-workspace", workspace]
         } else if let project {
             arguments += ["-project", project]
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: xcodebuildPath)
-        process.arguments = arguments
-        process.currentDirectoryURL = root
-        process.environment = BuildEnvironmentLoader.loadEnvironment(
-            projectURL: root,
-            identifier: "xcode"
-        )
-        let output = Pipe()
-        let error = Pipe()
-        process.standardOutput = output
-        process.standardError = error
-        do {
-            try process.run()
-        } catch {
+        let environment = await BuildEnvironmentLoader.loadEnvironment(projectURL: root, identifier: "xcode", io: io)
+        let launch = ProcessLaunch(executable: URL(fileURLWithPath: xcodebuildPath), arguments: arguments, directory: root, environment: environment)
+        guard let result = try? await io.processHost.run(launch) else {
             return []
         }
-        let data = process.readToEndAndWait(output: output, error: error).output
-        return Self.schemes(fromListJSON: data)
+        return Self.schemes(fromListJSON: result.output)
     }
 
     /// @brief The schemes in `xcodebuild -list -json` output.

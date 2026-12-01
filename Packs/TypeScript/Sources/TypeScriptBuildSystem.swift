@@ -26,12 +26,12 @@ struct TypeScriptBuildSystem: DetectableBuildSystem {
         ["tsconfig.json", "jsconfig.json"]
     }
 
-    static func detect(in projectRoot: URL) -> TypeScriptBuildSystem? {
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> TypeScriptBuildSystem? {
         let system = TypeScriptBuildSystem()
-        return system.buildFileURL(in: projectRoot) != nil ? system : nil
+        return await system.buildFileURL(in: projectRoot, fileSystem: io.fileSystem) != nil ? system : nil
     }
 
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         if action == .build {
             return single("npx", ["tsc", "--noEmit", "--pretty", "false"])
         }

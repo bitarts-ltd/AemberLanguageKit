@@ -15,7 +15,9 @@
     directory (a CTestTestfile.cmake), else with ninja's test target.
 
     build.json's buildDirectory replaces the one detected. Both write
-    compile_commands.json with their generators.
+    compile_commands.json with their generators. Detection and the
+    commands' checks stat the project's files through its I/O, each in
+    one call.
 */
 
 import Foundation
@@ -40,23 +42,23 @@ struct CMakeBuildSystem: DetectableBuildSystem {
         ["CMakeLists.txt"]
     }
 
-    static func detect(in projectRoot: URL) -> CMakeBuildSystem? {
-        guard CMakeBuildSystem().buildFileURL(in: projectRoot) != nil else {
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> CMakeBuildSystem? {
+        let buildFile = projectRoot.appendingPathComponent("CMakeLists.txt")
+        let folders = buildDirectories.map { projectRoot.appendingPathComponent($0) }
+        let infos = await io.fileSystem.infos(at: [buildFile] + folders)
+        guard infos[buildFile] != nil else {
             return nil
         }
-        let directory = buildDirectories.first { name in
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: projectRoot.appendingPathComponent(name).path, isDirectory: &isDirectory) && isDirectory.boolValue
-        }
+        let directory = zip(buildDirectories, folders).first { infos[$0.1]?.isDirectory == true }?.0
         return CMakeBuildSystem(buildDirectory: directory)
     }
 
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         let directory = config?.buildDirectory ?? buildDirectory ?? "build"
         if action == .build {
             var steps: [BuildStep] = []
             let cache = projectRoot.appendingPathComponent(directory).appendingPathComponent("CMakeCache.txt")
-            if !FileManager.default.fileExists(atPath: cache.path) {
+            if await !context.io.fileSystem.exists(cache) {
                 steps.append(BuildStep(executable: "cmake", arguments: ["-S", ".", "-B", directory]))
             }
             steps.append(BuildStep(executable: "cmake", arguments: ["--build", directory]))
@@ -66,7 +68,7 @@ struct CMakeBuildSystem: DetectableBuildSystem {
     }
 
     func compilationDatabase(for projectURL: URL, context: any BuildSystemContext, onOutput: ((String) -> Void)?) async throws -> CompilationDatabaseOutput {
-        .generated(try await CMakeGenerator(executablePath: context.toolPath("cmake")).generate(projectURL: projectURL, buildDirectory: buildDirectory, onOutput: onOutput))
+        .generated(try await CMakeGenerator(executablePath: context.toolPath("cmake"), io: context.io).generate(projectURL: projectURL, buildDirectory: buildDirectory, onOutput: onOutput))
     }
 
     /// @brief ctest's command, writing a JUnit report.
@@ -104,23 +106,32 @@ struct NinjaBuildSystem: DetectableBuildSystem {
         ["build.ninja", "rules.ninja"].map { name in buildDirectory.map { "\($0)/\(name)" } ?? name }
     }
 
-    static func detect(in projectRoot: URL) -> NinjaBuildSystem? {
-        buildDirectories.map { NinjaBuildSystem(buildDirectory: $0) }.first { $0.buildFileURL(in: projectRoot) != nil }
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> NinjaBuildSystem? {
+        let systems = buildDirectories.map { NinjaBuildSystem(buildDirectory: $0) }
+        let infos = await io.fileSystem.infos(at: systems.flatMap { $0.buildFileURLs(in: projectRoot) })
+        return systems.first { $0.buildFileURLs(in: projectRoot).contains { infos[$0] != nil } }
     }
 
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    /// @brief The build's files in a project, whether they exist or not.
+    /// @param projectRoot The project root
+    /// @return The files
+    func buildFileURLs(in projectRoot: URL) -> [URL] {
+        buildFiles.map { projectRoot.appendingPathComponent($0) }
+    }
+
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         let directory = config?.buildDirectory ?? buildDirectory ?? "."
         if action == .build {
             return single("ninja", ["-C", directory])
         }
         let ctestFile = projectRoot.appendingPathComponent(directory).appendingPathComponent("CTestTestfile.cmake")
-        guard FileManager.default.fileExists(atPath: ctestFile.path) else {
+        guard await context.io.fileSystem.exists(ctestFile) else {
             return single("ninja", ["-C", directory, "test"])
         }
         return CMakeBuildSystem.ctestCommand(directory: directory, filter: filter, identifier: identifier, outputDirectory: outputDirectory)
     }
 
     func compilationDatabase(for projectURL: URL, context: any BuildSystemContext, onOutput: ((String) -> Void)?) async throws -> CompilationDatabaseOutput {
-        .generated(try await NinjaGenerator(executablePath: context.toolPath("ninja")).generate(projectURL: projectURL, buildDirectory: buildDirectory, onOutput: onOutput))
+        .generated(try await NinjaGenerator(executablePath: context.toolPath("ninja"), io: context.io).generate(projectURL: projectURL, buildDirectory: buildDirectory, onOutput: onOutput))
     }
 }

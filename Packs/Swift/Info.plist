@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>AemberPackAPIVersion</key>
-	<string>0.2</string>
+	<string>1.0</string>
 	<key>AemberPackAuthor</key>
 	<string>BitArts</string>
 	<key>AemberPackDescription</key>

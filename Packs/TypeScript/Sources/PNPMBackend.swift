@@ -17,7 +17,9 @@
     "name@version(peer@version)") and 6 (packages only, keys
     "/name@version"), the root importer's sections giving each direct
     dependency's version. A link: dependency is a folder. A package's
-    files are its folder in node_modules/.pnpm when installed.
+    files are its folder in node_modules/.pnpm when installed. Files are
+    read through the project's file system; the packages' folders are
+    stat-ed in one call and the folders' package.json files read in one.
 
     A workspace's members (pnpm-workspace.yaml's "packages") are the
     graph's members: each one's importer in the lockfile (its folder's
@@ -47,20 +49,23 @@ enum NodePackageManager: String {
     /// package.json's packageManager field ("yarn@4.5.3") wins; else
     /// pnpm-lock.yaml means pnpm, yarn.lock Yarn, and anything else
     /// npm.
+    /// The files are stat-ed in one call, then package.json read.
     /// @param folder The folder
+    /// @param fileSystem The project's files
     /// @return The tool, or nil without a package.json
-    static func detect(in folder: URL) -> NodePackageManager? {
+    static func detect(in folder: URL, fileSystem: any ProjectFileSystem) async -> NodePackageManager? {
         let manifest = folder.appendingPathComponent("package.json")
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: manifest.path) else { return nil }
-        if let object = try? PackageJSON.object(at: manifest), let field = object["packageManager"] as? String,
-           let manager = fromField(field) {
+        let pnpmLock = folder.appendingPathComponent("pnpm-lock.yaml")
+        let yarnLock = folder.appendingPathComponent("yarn.lock")
+        let infos = await fileSystem.infos(at: [manifest, pnpmLock, yarnLock])
+        guard infos[manifest] != nil else { return nil }
+        if let object = try? await PackageJSON.object(at: manifest, fileSystem: fileSystem), let field = object["packageManager"] as? String, let manager = fromField(field) {
             return manager
         }
-        if fileManager.fileExists(atPath: folder.appendingPathComponent("pnpm-lock.yaml").path) {
+        if infos[pnpmLock] != nil {
             return .pnpm
         }
-        if fileManager.fileExists(atPath: folder.appendingPathComponent("yarn.lock").path) {
+        if infos[yarnLock] != nil {
             return .yarn
         }
         return .npm
@@ -77,9 +82,10 @@ enum NodePackageManager: String {
     /// @brief A folder's package.json, when this tool manages it.
     /// @param folder The folder
     /// @param manager The tool asking
+    /// @param fileSystem The project's files
     /// @return package.json, or nil
-    static func manifest(in folder: URL, for manager: NodePackageManager) -> URL? {
-        detect(in: folder) == manager ? folder.appendingPathComponent("package.json") : nil
+    static func manifest(in folder: URL, for manager: NodePackageManager, fileSystem: any ProjectFileSystem) async -> URL? {
+        await detect(in: folder, fileSystem: fileSystem) == manager ? folder.appendingPathComponent("package.json") : nil
     }
 
     /// The backends' identifiers, for what npm-like tools share in the
@@ -168,15 +174,17 @@ final class PNPMBackend: PackageBackend {
         PackStrings.text("Install pnpm, with “corepack enable pnpm” or from pnpm.io.").localized
     }
 
-    static func manifest(in folder: URL) -> URL? {
-        NodePackageManager.manifest(in: folder, for: .pnpm)
+    static func manifest(in folder: URL, fileSystem: any ProjectFileSystem) async -> URL? {
+        await NodePackageManager.manifest(in: folder, for: .pnpm, fileSystem: fileSystem)
     }
 
     let manifestURL: URL
+    let io: ProjectIO
     let runner: PackageToolRunner
 
-    init(manifestURL: URL, runner: PackageToolRunner) {
+    init(manifestURL: URL, io: ProjectIO, runner: PackageToolRunner) {
         self.manifestURL = manifestURL
+        self.io = io
         self.runner = runner
     }
 
@@ -184,17 +192,23 @@ final class PNPMBackend: PackageBackend {
         [folder.appendingPathComponent("pnpm-lock.yaml")]
     }
 
-    func checkTool() -> PackageToolStatus {
-        runner.find(Self.toolName).map { .available($0) } ?? .missing
+    func checkTool() async -> PackageToolStatus {
+        await runner.find(Self.toolName).map { .available($0) } ?? .missing
     }
 
-    func readGraph() throws -> PackageGraph {
-        guard let manifest = try PackageJSON.object(at: manifestURL) else {
+    func readGraph() async throws -> PackageGraph {
+        let workspaceURL = folder.appendingPathComponent("pnpm-workspace.yaml")
+        let files = await fileSystem.read([manifestURL, lockfileURLs[0], workspaceURL])
+        func text(_ url: URL) -> String? {
+            (try? files[url]?.get()).flatMap { String(data: $0, encoding: .utf8) }
+        }
+        guard let data = try? files[manifestURL]?.get() else {
             throw PackageError.unreadable(manifestURL.lastPathComponent)
         }
-        let lock = (try? String(contentsOf: lockfileURLs[0], encoding: .utf8)).map { LockfileText.parse($0) }
-        let workspace = (try? String(contentsOf: folder.appendingPathComponent("pnpm-workspace.yaml"), encoding: .utf8)).map(PackageWorkspaces.pnpmPatterns) ?? []
-        return Self.graph(manifest: manifest, lock: lock, folder: folder, workspace: workspace)
+        let manifest = try PackageJSON.object(data, name: manifestURL.lastPathComponent)
+        let lock = text(lockfileURLs[0]).map { LockfileText.parse($0) }
+        let workspace = text(workspaceURL).map(PackageWorkspaces.pnpmPatterns) ?? []
+        return await Self.graph(manifest: manifest, lock: lock, folder: folder, workspace: workspace, fileSystem: fileSystem)
     }
 
     func declarationLine(of dependency: PackageDependency, in manifest: String) -> Int? {
@@ -289,12 +303,14 @@ final class PNPMBackend: PackageBackend {
     /// @param lock pnpm-lock.yaml read, nil without the file
     /// @param folder The project's folder, for checkouts
     /// @param workspace pnpm-workspace.yaml's member patterns
+    /// @param fileSystem The project's files: the members found, the
+    /// checkouts stat-ed in one call and the folders' package.json
+    /// files read in one
     /// @return The graph
-    static func graph(manifest: [String: Any], lock: [String: Any]?, folder: URL, workspace: [String] = []) -> PackageGraph {
+    static func graph(manifest: [String: Any], lock: [String: Any]?, folder: URL, workspace: [String] = [], fileSystem: any ProjectFileSystem) async -> PackageGraph {
         let rootName = manifest["name"] as? String ?? folder.lastPathComponent
         let direct = NPMBackend.dependencies(of: manifest)
-        let memberPaths = PackageWorkspaces.folders(matching: workspace, in: folder)
-        let memberManifests = memberPaths.compactMap { path in PackageWorkspaces.readMember(path, in: folder).map { (path, $0) } }
+        let memberManifests = await PackageWorkspaces.members(matching: workspace, in: folder, fileSystem: fileSystem)
         guard let lock, lock["lockfileVersion"] != nil else {
             var graph = PackageGraph(rootName: rootName, dependencies: direct, isResolved: false, hasEdges: false)
             graph.members = memberManifests.map { path, read in
@@ -307,7 +323,6 @@ final class PNPMBackend: PackageBackend {
         let snapshots = major >= 9 ? lock["snapshots"] as? [String: Any] ?? [:] : packages
         let prefix = major >= 9 ? "" : "/"
         let importer = (lock["importers"] as? [String: Any])?["."] as? [String: Any] ?? lock
-        let fileManager = FileManager.default
 
         // A dependency's key: name@version, or its version when that is
         // a key itself (v6's file:, an alias's name@version)
@@ -318,10 +333,9 @@ final class PNPMBackend: PackageBackend {
             return nil
         }
 
-        func folderVersion(_ path: String) -> String? {
-            let object = try? PackageJSON.object(at: folder.appendingPathComponent(path).appendingPathComponent("package.json"))
-            return object?["version"] as? String
-        }
+        // The folders whose package.json gives a package's version, by
+        // the package's id, read together at the end
+        var versionFolders: [(id: String, path: String)] = []
 
         var resolved: [ResolvedPackage] = []
         for snapshotKey in snapshots.keys.sorted() {
@@ -338,7 +352,8 @@ final class PNPMBackend: PackageBackend {
             var source = PackageSource.registry(nil)
             if let directory = resolution["directory"] as? String {
                 source = .path(directory)
-                version = folderVersion(directory)
+                version = nil
+                versionFolders.append((snapshotKey, directory))
             } else if let repository = resolution["repo"] as? String {
                 source = .git(repository)
                 version = nil
@@ -362,7 +377,7 @@ final class PNPMBackend: PackageBackend {
                 version: version,
                 revision: (resolution["commit"] as? String),
                 source: source,
-                checkout: fileManager.fileExists(atPath: store.path) ? store : nil,
+                checkout: store,
                 dependencies: children
             ))
         }
@@ -391,14 +406,8 @@ final class PNPMBackend: PackageBackend {
                 let path = relativePath(String(version.dropFirst("link:".count)), from: base)
                 let id = dependency.name + "@link:" + path
                 if !resolved.contains(where: { $0.id == id }) {
-                    let target = folder.appendingPathComponent(path)
-                    resolved.append(ResolvedPackage(
-                        id: id,
-                        name: dependency.name,
-                        version: folderVersion(path),
-                        source: .path(path),
-                        checkout: fileManager.fileExists(atPath: target.path) ? target : nil
-                    ))
+                    resolved.append(ResolvedPackage(id: id, name: dependency.name, source: .path(path), checkout: folder.appendingPathComponent(path)))
+                    versionFolders.append((id, path))
                 }
                 result.resolvedID = id
                 return result
@@ -416,12 +425,20 @@ final class PNPMBackend: PackageBackend {
             )
         }
         // A direct package not in the store is still linked at the top
-        for dependency in dependencies {
-            guard let id = dependency.resolvedID, let index = resolved.firstIndex(where: { $0.id == id }), resolved[index].checkout == nil else { continue }
-            let top = folder.appendingPathComponent("node_modules").appendingPathComponent(dependency.name)
-            if fileManager.fileExists(atPath: top.path) {
-                resolved[index].checkout = top
-            }
+        let tops = dependencies.compactMap { dependency in dependency.resolvedID.map { (id: $0, url: folder.appendingPathComponent("node_modules").appendingPathComponent(dependency.name)) } }
+        let existing = await PackageWorkspaces.existing(resolved.compactMap(\.checkout) + tops.map(\.url), fileSystem: fileSystem)
+        for index in resolved.indices where resolved[index].checkout.map(existing.contains) != true {
+            resolved[index].checkout = nil
+        }
+        for top in tops where existing.contains(top.url) {
+            guard let index = resolved.firstIndex(where: { $0.id == top.id }), resolved[index].checkout == nil else { continue }
+            resolved[index].checkout = top.url
+        }
+        let versionURLs = versionFolders.map { folder.appendingPathComponent($0.path).appendingPathComponent("package.json") }
+        let versionFiles = versionURLs.isEmpty ? [:] : await fileSystem.read(versionURLs)
+        for (pending, url) in zip(versionFolders, versionURLs) {
+            guard let index = resolved.firstIndex(where: { $0.id == pending.id }), let data = try? versionFiles[url]?.get() else { continue }
+            resolved[index].version = (try? PackageJSON.object(data, name: url.lastPathComponent))?["version"] as? String
         }
         var graph = PackageGraph(rootName: rootName, dependencies: dependencies, packages: resolved, isResolved: true, hasEdges: true)
         // A member another one links to is that package

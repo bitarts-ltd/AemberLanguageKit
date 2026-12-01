@@ -9,13 +9,14 @@
     CMakeLists can be configured through defines in it. Variables are
     KEY=VALUE lines, with comments and quoted values.
 
-    Three layers, each over the one before: the app's own environment;
+    Three layers, each over the one before: the host's own environment;
     the project's shared variables, .aember/{identifier}-env; and the
     project's active named environment (Debug, Release, Sanitizers...),
     .aember/{identifier}-env.{name}. The Build Environments dialog edits
     them. The active environment's name is in .aember/active-env, which
     is the user's own (.aember is kept out of git by default); with
     none, or one whose file is gone, only the shared variables apply.
+    Every file is read and written through the project's file system.
 */
 
 import Foundation
@@ -29,23 +30,15 @@ public enum BuildEnvironmentLoader {
 
     /// @brief Load environment for a build system process.
     /// @detail
-    /// Starts with the current process environment, merges in the
-    /// project's shared variables, then its active environment's.
+    /// Starts with the host's own environment, merges in the project's
+    /// shared variables, then its active environment's.
     /// @param projectURL The project root directory
     /// @param identifier The build system identifier (e.g. "cmake")
+    /// @param io The project's I/O
     /// @return Merged environment dictionary
-    public static func loadEnvironment(
-        projectURL: URL,
-        identifier: String
-    ) -> [String: String] {
-        return loadEnvironment(
-            projectURL: projectURL,
-            identifier: identifier,
-            environment: activeEnvironment(
-                projectURL: projectURL,
-                identifier: identifier
-            )
-        )
+    public static func loadEnvironment(projectURL: URL, identifier: String, io: ProjectIO) async -> [String: String] {
+        let active = await activeEnvironment(projectURL: projectURL, identifier: identifier, fileSystem: io.fileSystem)
+        return await loadEnvironment(projectURL: projectURL, identifier: identifier, environment: active, io: io)
     }
 
     /// @brief Load environment with a given named environment.
@@ -53,20 +46,16 @@ public enum BuildEnvironmentLoader {
     /// @param identifier The build system identifier (e.g. "cmake")
     /// @param environment The named environment laid over the shared
     /// variables, or nil for the shared variables only
+    /// @param io The project's I/O
     /// @return Merged environment dictionary
-    public static func loadEnvironment(
-        projectURL: URL,
-        identifier: String,
-        environment name: String?
-    ) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
-        environment.merge(
-            variables(projectURL: projectURL, identifier: identifier)
-        ) { _, new in new }
-        if let name {
-            environment.merge(variables(
-                projectURL: projectURL, identifier: identifier, environment: name
-            )) { _, new in new }
+    public static func loadEnvironment(projectURL: URL, identifier: String, environment name: String?, io: ProjectIO) async -> [String: String] {
+        var environment = await io.processHost.environment()
+        let shared = environmentFileURL(projectURL: projectURL, identifier: identifier)
+        let named = name.map { environmentFileURL(projectURL: projectURL, identifier: identifier, environment: $0) }
+        let files = await io.fileSystem.read([shared] + (named.map { [$0] } ?? []))
+        for url in [shared] + (named.map { [$0] } ?? []) {
+            guard let data = try? files[url]?.get(), let text = String(data: data, encoding: .utf8) else { continue }
+            environment.merge(parse(text)) { _, new in new }
         }
         return environment
     }
@@ -76,18 +65,11 @@ public enum BuildEnvironmentLoader {
     /// @param identifier The build system identifier
     /// @param environment A named environment, or nil for the shared
     /// variables
+    /// @param fileSystem The project's files
     /// @return The variables, none when there is no file
-    public static func variables(
-        projectURL: URL,
-        identifier: String,
-        environment: String? = nil
-    ) -> [String: String] {
-        let url = environmentFileURL(
-            projectURL: projectURL,
-            identifier: identifier,
-            environment: environment
-        )
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
+    public static func variables(projectURL: URL, identifier: String, environment: String? = nil, fileSystem: any ProjectFileSystem) async -> [String: String] {
+        let url = environmentFileURL(projectURL: projectURL, identifier: identifier, environment: environment)
+        guard let content = await fileSystem.readTextIfExists(url) else {
             return [:]
         }
         return parse(content)
@@ -158,16 +140,20 @@ public enum BuildEnvironmentLoader {
     /// @brief The project's named environments.
     /// @param projectURL The project root directory
     /// @param identifier The build system identifier
+    /// @param fileSystem The project's files
     /// @return Their names, sorted
-    public static func environments(
-        projectURL: URL,
-        identifier: String
-    ) -> [String] {
+    public static func environments(projectURL: URL, identifier: String, fileSystem: any ProjectFileSystem) async -> [String] {
         let folder = projectURL.appendingPathComponent(".aember")
+        let names = ((try? await fileSystem.contentsOfDirectory(at: folder)) ?? []).map(\.name)
+        return environments(named: names, identifier: identifier)
+    }
+
+    /// @brief The named environments among the names in .aember.
+    /// @param names The names of the items in .aember
+    /// @param identifier The build system identifier
+    /// @return The environments' names, sorted
+    public static func environments(named names: [String], identifier: String) -> [String] {
         let prefix = "\(identifier)-env."
-        let names = (try? FileManager.default.contentsOfDirectory(
-            atPath: folder.path
-        )) ?? []
         return names
             .filter { $0.hasPrefix(prefix) && $0.count > prefix.count }
             .map { String($0.dropFirst(prefix.count)) }
@@ -178,21 +164,15 @@ public enum BuildEnvironmentLoader {
     /// @brief The project's active environment.
     /// @param projectURL The project root directory
     /// @param identifier The build system identifier
+    /// @param fileSystem The project's files
     /// @return Its name, or nil when none is active or its file is gone
-    public static func activeEnvironment(
-        projectURL: URL,
-        identifier: String
-    ) -> String? {
-        let url = projectURL
-            .appendingPathComponent(".aember")
-            .appendingPathComponent(activeFileName)
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+    public static func activeEnvironment(projectURL: URL, identifier: String, fileSystem: any ProjectFileSystem) async -> String? {
+        let url = projectURL.appendingPathComponent(".aember").appendingPathComponent(activeFileName)
+        guard let text = await fileSystem.readTextIfExists(url) else {
             return nil
         }
         let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard environments(projectURL: projectURL, identifier: identifier)
-            .contains(name)
-        else {
+        guard await environments(projectURL: projectURL, identifier: identifier, fileSystem: fileSystem).contains(name) else {
             return nil
         }
         return name
@@ -202,24 +182,19 @@ public enum BuildEnvironmentLoader {
     /// @param name The environment's name, or nil for the shared
     /// variables only
     /// @param projectURL The project root directory
+    /// @param fileSystem The project's files
     /// @return Nothing
     /// @throws When .aember can't be written
-    public static func setActiveEnvironment(
-        _ name: String?,
-        projectURL: URL
-    ) throws {
-        let folder = projectURL.appendingPathComponent(".aember")
-        let url = folder.appendingPathComponent(activeFileName)
+    public static func setActiveEnvironment(_ name: String?, projectURL: URL, fileSystem: any ProjectFileSystem) async throws {
+        let url = projectURL.appendingPathComponent(".aember").appendingPathComponent(activeFileName)
         guard let name else {
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
+            do {
+                try await fileSystem.delete(url)
+            } catch where ProjectFileSystemError.isNoSuchFile(error) {
             }
             return
         }
-        try FileManager.default.createDirectory(
-            at: folder, withIntermediateDirectories: true
-        )
-        try (name + "\n").write(to: url, atomically: true, encoding: .utf8)
+        try await fileSystem.write(Data((name + "\n").utf8), to: url, options: ProjectWriteOptions(createsFolders: true))
     }
 
     /// @brief Whether a name can name an environment: not empty, and

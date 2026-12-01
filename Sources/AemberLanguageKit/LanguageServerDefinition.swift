@@ -14,7 +14,9 @@
     folder), and preparing the project before it starts. Where several
     servers serve a language, Aember uses the first installed, in
     priority order. Languages that share a serverKey share one running
-    server per project (clangd for C, C++ and Objective-C).
+    server per project (clangd for C, C++ and Objective-C). The hooks
+    run on the project's host and read its files through its I/O, as
+    the server runs where the project is.
 */
 
 import Foundation
@@ -64,20 +66,21 @@ public struct LanguageServerDefinition: Sendable {
     /// When a running server is restarted
     public var restartTriggers: Set<LanguageServerRestartTrigger>
 
-    /// Finds the executable itself, before the usual search; nil when
-    /// it isn't there
-    public var locate: (@Sendable () -> URL?)?
+    /// Finds the executable itself on the project's host, through the
+    /// project's I/O, before the usual search; nil when it isn't there
+    public var locate: (@Sendable (ProjectIO) async -> URL?)?
 
-    /// Whether an executable found can serve LSP (a version check);
-    /// one it refuses counts as not installed
-    public var accepts: (@Sendable (URL) -> Bool)?
+    /// Whether an executable found on the project's host can serve LSP
+    /// (a version check); one it refuses counts as not installed
+    public var accepts: (@Sendable (URL, ProjectIO) async -> Bool)?
 
-    /// The arguments for a project, given the project's root and the
-    /// configured arguments
-    public var projectArguments: (@Sendable (URL, [String]) -> [String])?
+    /// The arguments for a project, given the project's root, the
+    /// configured arguments and the project's I/O
+    public var projectArguments: (@Sendable (URL, [String], ProjectIO) async -> [String])?
 
-    /// Runs before the server starts for a project
-    public var prepare: (@Sendable (URL) -> Void)?
+    /// Runs before the server starts for a project, given its root and
+    /// I/O
+    public var prepare: (@Sendable (URL, ProjectIO) async -> Void)?
 
     /// @brief A server.
     /// @param name Its name
@@ -106,10 +109,10 @@ public struct LanguageServerDefinition: Sendable {
         initializationOptions: Data? = nil,
         installGuidance: LocalizedText,
         restartTriggers: Set<LanguageServerRestartTrigger> = [],
-        locate: (@Sendable () -> URL?)? = nil,
-        accepts: (@Sendable (URL) -> Bool)? = nil,
-        projectArguments: (@Sendable (URL, [String]) -> [String])? = nil,
-        prepare: (@Sendable (URL) -> Void)? = nil
+        locate: (@Sendable (ProjectIO) async -> URL?)? = nil,
+        accepts: (@Sendable (URL, ProjectIO) async -> Bool)? = nil,
+        projectArguments: (@Sendable (URL, [String], ProjectIO) async -> [String])? = nil,
+        prepare: (@Sendable (URL, ProjectIO) async -> Void)? = nil
     ) {
         self.name = name
         self.executable = executable
@@ -129,8 +132,10 @@ public struct LanguageServerDefinition: Sendable {
 
     /// @brief The arguments for a project.
     /// @param projectRoot The project's root
+    /// @param io The project's I/O
     /// @return The configured arguments, with the project's
-    public func arguments(for projectRoot: URL) -> [String] {
-        projectArguments?(projectRoot, arguments) ?? arguments
+    public func arguments(for projectRoot: URL, io: ProjectIO) async -> [String] {
+        guard let projectArguments else { return arguments }
+        return await projectArguments(projectRoot, arguments, io)
     }
 }

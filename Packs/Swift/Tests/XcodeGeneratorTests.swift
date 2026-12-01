@@ -49,7 +49,7 @@ struct XcodeGeneratorTests {
 
     /// @brief clang lines yield one command each, in the project root
     /// until a -working-directory is seen.
-    @Test func parsesClangInvocations() {
+    @Test func parsesClangInvocations() async {
         let log = [
             "CompileC /dd/main.o /proj/src/main.m normal arm64 objective-c",
             "    cd /proj",
@@ -62,7 +62,7 @@ struct XcodeGeneratorTests {
             "    \(Self.toolchain)/clang -o app main.o",
             "Ld /dd/App normal",
         ].joined(separator: "\n")
-        let commands = XcodeGenerator().parseCompilationCommands(
+        let commands = await XcodeGenerator(io: .disk).parseCompilationCommands(
             from: log,
             projectURL: URL(fileURLWithPath: "/proj")
         )
@@ -78,7 +78,7 @@ struct XcodeGeneratorTests {
 
     /// @brief swiftc lines expand to one command per SwiftFileList entry
     /// and set the working directory for later lines.
-    @Test func parsesSwiftFileLists() throws {
+    @Test func parsesSwiftFileLists() async throws {
         let fixture = try BuildSystemFixture()
         let fileList = try fixture.write(
             "App.SwiftFileList",
@@ -92,7 +92,7 @@ struct XcodeGeneratorTests {
             swift,
             Self.clangLine("/proj/after.m"),
         ].joined(separator: "\n")
-        let commands = XcodeGenerator().parseCompilationCommands(
+        let commands = await XcodeGenerator(io: .disk).parseCompilationCommands(
             from: log,
             projectURL: URL(fileURLWithPath: "/proj")
         )
@@ -111,8 +111,8 @@ struct XcodeGeneratorTests {
         "    swiftc -module-name App -c a.swift b.swift",
         "    swiftc -module-name App @/no/such/App.SwiftFileList -c",
     ])
-    func skipsSwiftWithoutFileList(line: String) {
-        let commands = XcodeGenerator().parseCompilationCommands(
+    func skipsSwiftWithoutFileList(line: String) async {
+        let commands = await XcodeGenerator(io: .disk).parseCompilationCommands(
             from: line,
             projectURL: URL(fileURLWithPath: "/proj")
         )
@@ -121,9 +121,9 @@ struct XcodeGeneratorTests {
 
     /// @brief Logs without compiler invocations yield nothing.
     @Test(arguments: ["", "** BUILD SUCCEEDED **\n", "Ld /dd/App normal\n"])
-    func emptyLogs(log: String) {
+    func emptyLogs(log: String) async {
         #expect(
-            XcodeGenerator().parseCompilationCommands(
+            await XcodeGenerator(io: .disk).parseCompilationCommands(
                 from: log,
                 projectURL: URL(fileURLWithPath: "/proj")
             ).isEmpty
@@ -171,7 +171,7 @@ struct XcodeGeneratorTests {
                 exit \(buildStatus) ;;
             esac
             """)
-        return (fixture, XcodeGenerator(executablePath: xcodebuild.path))
+        return (fixture, XcodeGenerator(executablePath: xcodebuild.path, io: .disk))
     }
 
     /// @brief Read the logged xcodebuild invocations.
@@ -195,7 +195,7 @@ struct XcodeGeneratorTests {
             onOutput: output.append
         )
         #expect(result == fixture.url(".aember/compile_commands.json"))
-        let derivedData = generator.derivedDataURL(for: fixture.root).path
+        let derivedData = await generator.derivedDataURL(for: fixture.root).path
         #expect(try calls(fixture) == [
             "-list -json -project App.xcodeproj",
             "-project App.xcodeproj -scheme App -configuration Debug "
@@ -228,7 +228,7 @@ struct XcodeGeneratorTests {
             project: "Other.xcodeproj",
             scheme: "Custom"
         )
-        let derivedData = generator.derivedDataURL(for: fixture.root).path
+        let derivedData = await generator.derivedDataURL(for: fixture.root).path
         #expect(try calls(fixture) == [
             "-project Other.xcodeproj -scheme Custom -configuration Debug "
                 + "-derivedDataPath \(derivedData) build",
@@ -239,7 +239,7 @@ struct XcodeGeneratorTests {
     /// second one still compiles, and logs, every file.
     @Test func emptiesItsBuildFolderFirst() async throws {
         let (fixture, generator) = try makeProject()
-        let derivedData = generator.derivedDataURL(for: fixture.root)
+        let derivedData = await generator.derivedDataURL(for: fixture.root)
         let leftover = derivedData.appendingPathComponent("leftover")
         try FileManager.default.createDirectory(
             at: derivedData,
@@ -254,12 +254,24 @@ struct XcodeGeneratorTests {
     }
 
     /// @brief Projects at different paths get different build folders.
-    @Test func buildFolderIsPerProject() {
-        let generator = XcodeGenerator()
-        let one = generator.derivedDataURL(for: URL(fileURLWithPath: "/a/App"))
-        let two = generator.derivedDataURL(for: URL(fileURLWithPath: "/b/App"))
+    @Test func buildFolderIsPerProject() async {
+        let generator = XcodeGenerator(io: .disk)
+        let one = await generator.derivedDataURL(for: URL(fileURLWithPath: "/a/App"))
+        let two = await generator.derivedDataURL(for: URL(fileURLWithPath: "/b/App"))
         #expect(one != two)
         #expect(one.lastPathComponent.hasPrefix("App-"))
+    }
+
+    /// @brief The default build folder is in the Caches of the host's
+    /// user, or a temporary folder of the host's while tests run.
+    @Test func buildFolderIsTheHosts() async {
+        let user = XcodeGenerator.defaultDerivedDataRoot(environment: ["HOME": "/home/dev"])
+        #expect(user.path == "/home/dev/Library/Caches/Aember/XcodeDerivedData")
+        let testing = XcodeGenerator.defaultDerivedDataRoot(environment: ["HOME": "/home/dev", "TMPDIR": "/scratch/", "XCTestSessionIdentifier": "1"])
+        #expect(testing.path == "/scratch/AemberTests-Caches/XcodeDerivedData")
+        let host = DiskProcessHost(environment: ["HOME": "/home/dev"])
+        let generator = XcodeGenerator(io: ProjectIO(fileSystem: DiskProjectFileSystem(), processHost: host))
+        #expect(await generator.derivedDataURL(for: URL(fileURLWithPath: "/a/App")).deletingLastPathComponent().path == user.path)
     }
 
     /// @brief A folder without a project or workspace is an error.

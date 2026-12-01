@@ -48,19 +48,21 @@ struct SwiftPMChecksTests {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         let manifest = try temp.write("Package.swift", "")
-        let backend = SwiftPMBackend(manifestURL: manifest, runner: runner)
+        let backend = SwiftPMBackend(manifestURL: manifest, io: .disk, runner: runner)
         let result = await backend.check(graph: graph, http: PackageHTTP(session: StubHTTPService().session))
         #expect(result.updates == [PackageUpdate(packageID: "swift-nio", current: "2.70.0", compatible: "2.72.0", latest: "3.0.0")])
         #expect(result.problems.count == 1)
         #expect(result.problems.first?.contains("broken") == true)
         // Branches and folders aren't asked about
         #expect(!runner.commands.contains { $0.line.contains("branchy") })
+        // git runs in the package's folder, on the project's host
+        #expect(runner.commands.allSatisfy { $0.folder.standardizedFileURL.path == temp.url.standardizedFileURL.path })
         #expect(result.advisories.isEmpty)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AEMBER_LIVE_PACKAGE_CHECKS"] != nil))
     func liveChecksReachTheRegistries() async throws {
-        let runner = ProcessPackageToolRunner()
+        let runner = ProcessPackageToolRunner(processHost: DiskProcessHost())
         let http = PackageHTTP()
         let temp = try PackageTempFolder()
         defer { temp.remove() }
@@ -72,7 +74,7 @@ struct SwiftPMChecksTests {
             packages: [swift]
         )
         let manifest = try temp.write("swift/Package.swift", "")
-        let result = await SwiftPMBackend(manifestURL: manifest, runner: runner).check(graph: graph, http: http)
+        let result = await SwiftPMBackend(manifestURL: manifest, io: .disk, runner: runner).check(graph: graph, http: http)
         let update = try #require(result.updates.first)
         #expect(update.compatible?.hasPrefix("1.0.") == true)
         #expect(update.latest.map { PackageVersion.isOlder("1.5.0", than: $0) } == true)

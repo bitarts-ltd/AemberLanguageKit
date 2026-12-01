@@ -152,13 +152,40 @@ public protocol ProcessHost: AnyObject, Sendable {
     func spawn(_ launch: ProcessLaunch, events: @escaping @Sendable (ProcessEvent) -> Void) async throws -> HostedProcess
 
     /// @brief Finds a program on the host's PATH.
+    /// @detail
+    /// The folders given are the host's: "~" is the home folder of the
+    /// user the host runs as, and a component that is just "*" stands
+    /// for every folder there, in descending numeric order, so the
+    /// newest of numbered versions comes first
+    /// ("~/.nvm/versions/node/*/bin").
     /// @param name The program's name
-    /// @param also More folders to look in, after PATH ("~/.cargo/bin")
+    /// @param also More folders to look in ("~/.cargo/bin")
     /// @return Its path, or nil if it isn't there
     func findExecutable(named name: String, also: [String]) async -> URL?
+
+    /// @brief The host's own environment, which a process gets when its
+    /// launch gives none.
+    /// @detail
+    /// HOME in it is the home folder of the user the host runs as.
+    /// @return The variables
+    func environment() async -> [String: String]
 }
 
 extension ProcessHost {
+
+    /// @brief Finds a program on the host's PATH alone.
+    /// @param name The program's name
+    /// @return Its path, or nil if it isn't there
+    public func findExecutable(named name: String) async -> URL? {
+        await findExecutable(named: name, also: [])
+    }
+
+    /// @brief The home folder of the user the host runs as.
+    /// @return HOME, or nil when the host has none
+    public func homeDirectory() async -> URL? {
+        guard let home = await environment()["HOME"], !home.isEmpty else { return nil }
+        return URL(fileURLWithPath: home, isDirectory: true)
+    }
 
     /// @brief Runs a process to its end, collecting what it printed.
     /// @param launch What to start; its input is null

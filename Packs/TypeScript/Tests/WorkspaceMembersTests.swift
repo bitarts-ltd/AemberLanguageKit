@@ -73,7 +73,7 @@ struct WorkspaceMembersTests {
 
     // MARK: - Finding Members
 
-    @Test func patternsFindMemberFolders() throws {
+    @Test func patternsFindMemberFolders() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         try temp.write("packages/a/package.json", "{}")
@@ -83,70 +83,91 @@ struct WorkspaceMembersTests {
         try temp.write("apps/web/site/package.json", "{}")
         try temp.write("tools/cli/package.json", "{}")
         try temp.write(".hidden/package.json", "{}")
-        func folders(_ patterns: [String]) -> [String] {
-            PackageWorkspaces.folders(matching: patterns, in: temp.url)
+        func folders(_ patterns: [String]) async -> [String] {
+            await PackageWorkspaces.folders(matching: patterns, in: temp.url, fileSystem: DiskProjectFileSystem())
         }
-        #expect(folders(["packages/*"]) == ["packages/a", "packages/b"])
-        #expect(folders(["packages/*", "!packages/b"]) == ["packages/a"])
-        #expect(folders(["apps/**"]) == ["apps/web/site"])
-        #expect(folders(["./tools/cli/", "packages/a"]) == ["packages/a", "tools/cli"])
-        #expect(folders(["pack*/[ab]"]) == ["packages/a", "packages/b"])
+        #expect(await folders(["packages/*"]) == ["packages/a", "packages/b"])
+        #expect(await folders(["packages/*", "!packages/b"]) == ["packages/a"])
+        #expect(await folders(["apps/**"]) == ["apps/web/site"])
+        #expect(await folders(["./tools/cli/", "packages/a"]) == ["packages/a", "tools/cli"])
+        #expect(await folders(["pack*/[ab]"]) == ["packages/a", "packages/b"])
         // The root, node_modules, hidden folders and escapes aren't members
-        #expect(folders(["**"]) == ["apps/web/site", "packages/a", "packages/b", "tools/cli"])
-        #expect(folders(["../x", "."]).isEmpty)
+        #expect(await folders(["**"]) == ["apps/web/site", "packages/a", "packages/b", "tools/cli"])
+        #expect(await folders(["../x", "."]).isEmpty)
         #expect(PackageWorkspaces.patterns(in: ["workspaces": ["a/*"]]) == ["a/*"])
         #expect(PackageWorkspaces.patterns(in: ["workspaces": ["packages": ["b/*"], "nohoist": ["x"]]]) == ["b/*"])
         #expect(PackageWorkspaces.patterns(in: [:]).isEmpty)
         #expect(PackageWorkspaces.pnpmPatterns("packages:\n  - 'packages/*'\n  - \"!**/test/**\"\n") == ["packages/*", "!**/test/**"])
-        let unnamed = try #require(PackageWorkspaces.readMember("packages/a", in: temp.url))
+        let members = await PackageWorkspaces.members(matching: ["packages/*"], in: temp.url, fileSystem: DiskProjectFileSystem())
+        let unnamed = try #require(members.first { $0.path == "packages/a" }?.read)
         #expect(unnamed.name == "a")
         #expect(!unnamed.hasName)
     }
 
+    @Test func membersAreFoundAFolderLevelAtATime() async throws {
+        let temp = try PackageTempFolder()
+        defer { temp.remove() }
+        for name in ["a", "b", "c", "d"] {
+            try temp.write("packages/\(name)/package.json", #"{"name": "@mono/\#(name)"}"#)
+            try temp.write("apps/\(name)/site/package.json", "{}")
+        }
+        let fileSystem = DiskProjectFileSystem()
+        let members = await PackageWorkspaces.members(matching: ["packages/*", "apps/*/site"], in: temp.url, fileSystem: fileSystem)
+        #expect(members.count == 8)
+        #expect(members.first { $0.path == "packages/a" }?.read.name == "@mono/a")
+        // The root, then packages and apps, then apps' folders: three
+        // listings, one stat of the manifests and one read of them
+        #expect(fileSystem.calls("contentsOfDirectories") == 3)
+        #expect(fileSystem.calls("contentsOfDirectory") == 0)
+        #expect(fileSystem.calls("infos") == 1)
+        #expect(fileSystem.calls("reads") == 1)
+        #expect(fileSystem.calls("read") == 0)
+    }
+
     // MARK: - Each Package Manager
 
-    @Test func npmWorkspace() throws {
+    @Test func npmWorkspace() async throws {
         let temp = try Self.workspace(sibling: "*", files: ["package-lock.json": try fixtures.text("workspace-npm-lock.json")])
         defer { temp.remove() }
-        let graph = try NPMBackend(manifestURL: temp.url.appendingPathComponent("package.json"), runner: FakePackageToolRunner()).readGraph()
+        let graph = try await NPMBackend(manifestURL: temp.url.appendingPathComponent("package.json"), io: .disk, runner: FakePackageToolRunner()).readGraph()
         try Self.expectWorkspace(graph, libID: "node_modules/@mono/lib", chalkID: "node_modules/chalk")
         #expect(graph.member("packages/app")?.packageID == "node_modules/@mono/app")
     }
 
-    @Test func pnpmWorkspace() throws {
+    @Test func pnpmWorkspace() async throws {
         let temp = try Self.workspace(sibling: "workspace:*", files: [
             "pnpm-lock.yaml": try fixtures.text("workspace-pnpm-lock.yaml"),
             "pnpm-workspace.yaml": "packages:\n  - \"packages/*\"\n",
         ])
         defer { temp.remove() }
-        let graph = try PNPMBackend(manifestURL: temp.url.appendingPathComponent("package.json"), runner: FakePackageToolRunner()).readGraph()
+        let graph = try await PNPMBackend(manifestURL: temp.url.appendingPathComponent("package.json"), io: .disk, runner: FakePackageToolRunner()).readGraph()
         try Self.expectWorkspace(graph, libID: "@mono/lib@link:packages/lib", chalkID: "chalk@4.1.2")
         #expect(PNPMBackend.relativePath("../lib", from: "packages/app") == "packages/lib")
         #expect(PNPMBackend.relativePath("./x/../y", from: "a") == "a/y")
     }
 
-    @Test func yarnClassicWorkspace() throws {
+    @Test func yarnClassicWorkspace() async throws {
         let temp = try Self.workspace(sibling: "*", files: ["yarn.lock": try fixtures.text("workspace-yarn-v1.lock")])
         defer { temp.remove() }
-        let graph = try YarnBackend(manifestURL: temp.url.appendingPathComponent("package.json"), runner: FakePackageToolRunner()).readGraph()
+        let graph = try await YarnBackend(manifestURL: temp.url.appendingPathComponent("package.json"), io: .disk, runner: FakePackageToolRunner()).readGraph()
         try Self.expectWorkspace(graph, libID: "@mono/lib@workspace:packages/lib", chalkID: "chalk@4.1.2")
         #expect(graph.package("@mono/lib@workspace:packages/lib")?.version == "1.0.0")
     }
 
-    @Test func yarnModernWorkspace() throws {
+    @Test func yarnModernWorkspace() async throws {
         let temp = try Self.workspace(sibling: "workspace:*", files: ["yarn.lock": try fixtures.text("workspace-yarn-berry.lock")])
         defer { temp.remove() }
-        let graph = try YarnBackend(manifestURL: temp.url.appendingPathComponent("package.json"), runner: FakePackageToolRunner()).readGraph()
+        let graph = try await YarnBackend(manifestURL: temp.url.appendingPathComponent("package.json"), io: .disk, runner: FakePackageToolRunner()).readGraph()
         try Self.expectWorkspace(graph, libID: "@mono/lib@workspace:packages/lib", chalkID: "chalk@npm:4.1.2")
         #expect(graph.member("packages/app")?.packageID == "@mono/app@workspace:packages/app")
         // A workspace's own lock entry gives its dependencies
         #expect(graph.package("@mono/lib@workspace:packages/lib")?.dependencies == ["has-flag@npm:4.0.0"])
     }
 
-    @Test func membersWithoutALockfile() throws {
+    @Test func membersWithoutALockfile() async throws {
         let temp = try Self.workspace(sibling: "*", files: [:])
         defer { temp.remove() }
-        let graph = try NPMBackend(manifestURL: temp.url.appendingPathComponent("package.json"), runner: FakePackageToolRunner()).readGraph()
+        let graph = try await NPMBackend(manifestURL: temp.url.appendingPathComponent("package.json"), io: .disk, runner: FakePackageToolRunner()).readGraph()
         #expect(!graph.isResolved)
         #expect(graph.members.map(\.name) == ["@mono/app", "@mono/lib"])
         #expect(graph.members.allSatisfy { $0.dependencies.allSatisfy { $0.resolvedID == nil } })
@@ -169,7 +190,7 @@ struct WorkspaceMembersTests {
     }
 
     @Test func npmMemberCommands() throws {
-        let backend = NPMBackend(manifestURL: URL(fileURLWithPath: "/w/package.json"), runner: FakePackageToolRunner())
+        let backend = NPMBackend(manifestURL: URL(fileURLWithPath: "/w/package.json"), io: .disk, runner: FakePackageToolRunner())
         func run(_ change: PackageChange) throws -> [[String]] {
             Self.commandLines(try backend.command(for: change, graph: Self.graph, manifest: "", member: Self.member))
         }
@@ -183,7 +204,7 @@ struct WorkspaceMembersTests {
     }
 
     @Test func pnpmMemberCommands() throws {
-        let backend = PNPMBackend(manifestURL: URL(fileURLWithPath: "/w/package.json"), runner: FakePackageToolRunner())
+        let backend = PNPMBackend(manifestURL: URL(fileURLWithPath: "/w/package.json"), io: .disk, runner: FakePackageToolRunner())
         func run(_ change: PackageChange) throws -> [[String]] {
             Self.commandLines(try backend.command(for: change, graph: Self.graph, manifest: "", member: Self.member))
         }

@@ -13,7 +13,8 @@
     result, duration and failure messages with their (1-based) places.
     Tests are named Target/identifier, as `-only-testing:` takes them.
     The Xcode build system's commands name their bundle as a report
-    of the `xcresult` format, which this reads.
+    of the `xcresult` format, which this reads. xcresulttool runs on the
+    project's host, where the bundle is.
 */
 
 import Foundation
@@ -25,23 +26,25 @@ import AemberLanguageKit
 enum XcodeResultBundleReader {
 
     /// @brief Runs xcresulttool with arguments and returns its stdout,
-    /// or nil when it fails; replaceable in tests. Called on the
-    /// reading thread only, so it needn't be Sendable.
-    typealias Tool = ([String]) -> Data?
+    /// or nil when it fails; replaceable in tests. Called by the
+    /// reading task only, so it needn't be Sendable.
+    typealias Tool = ([String]) async -> Data?
 
     /// The format Xcode's commands name their bundles with
     static let format = "xcresult"
 
     /// The pack's reader for it
-    static let reader = BuildReportReader(identifier: format) { read(bundle: $0) }
+    static let reader = BuildReportReader(identifier: format) { bundle, io in
+        await read(bundle: bundle) { await runXCResultTool($0, host: io.processHost) }
+    }
 
     /// @brief Reads a bundle's diagnostics and tests.
     /// @param bundle The .xcresult bundle
     /// @param tool Runs xcresulttool
     /// @return The diagnostics and tests, each nil when unreadable
-    static func read(bundle: URL, tool: Tool = runXCResultTool) -> BuildReport {
-        let build = tool(["get", "build-results", "--path", bundle.path, "--compact"])
-        let tests = tool(["get", "test-results", "tests", "--path", bundle.path, "--compact"])
+    static func read(bundle: URL, tool: Tool) async -> BuildReport {
+        let build = await tool(["get", "build-results", "--path", bundle.path, "--compact"])
+        let tests = await tool(["get", "test-results", "tests", "--path", bundle.path, "--compact"])
         return BuildReport(diagnostics: build.flatMap(diagnostics(fromBuildResults:)), tests: tests.flatMap(tests(fromTestResults:)))
     }
 
@@ -179,23 +182,16 @@ enum XcodeResultBundleReader {
         }
     }
 
-    /// @brief Runs `xcrun xcresulttool` and returns its stdout.
+    /// @brief Runs `xcrun xcresulttool` on a host and returns its
+    /// stdout.
     /// @param arguments The tool's arguments
+    /// @param host The project's host
     /// @return stdout, or nil when it exits with an error
-    static func runXCResultTool(_ arguments: [String]) -> Data? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["xcresulttool"] + arguments
-        let output = Pipe()
-        let error = Pipe()
-        process.standardOutput = output
-        process.standardError = error
-        do {
-            try process.run()
-        } catch {
+    static func runXCResultTool(_ arguments: [String], host: any ProcessHost) async -> Data? {
+        let launch = ProcessLaunch(executable: URL(fileURLWithPath: "/usr/bin/xcrun"), arguments: ["xcresulttool"] + arguments)
+        guard let result = try? await host.run(launch), result.status == 0 else {
             return nil
         }
-        let data = process.readToEndAndWait(output: output, error: error)
-        return process.terminationStatus == 0 ? data.output : nil
+        return result.output
     }
 }

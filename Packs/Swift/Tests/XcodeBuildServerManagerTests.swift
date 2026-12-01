@@ -54,10 +54,7 @@ struct XcodeBuildServerManagerTests {
             cat "\(listFile.path)"
             """
         )
-        let manager = XcodeBuildServerManager(
-            executablePath: tool.path,
-            xcodebuildPath: xcodebuild.path
-        )
+        let manager = XcodeBuildServerManager(executablePath: tool.path, xcodebuildPath: xcodebuild.path, io: .disk)
         return (fixture, manager)
     }
 
@@ -72,26 +69,31 @@ struct XcodeBuildServerManagerTests {
     // MARK: - Locating
 
     /// @brief An explicit path is used only if it is executable.
-    @Test func findExecutable() throws {
+    @Test func findExecutable() async throws {
         let (fixture, manager) = try makeFixture()
-        #expect(manager.findExecutable()
-            == fixture.url("tools/xcode-build-server"))
+        #expect(await manager.findExecutable() == fixture.url("tools/xcode-build-server"))
 
         let plain = try fixture.write("tools/not-executable", "")
-        #expect(XcodeBuildServerManager(executablePath: plain.path)
-            .findExecutable() == nil)
-        #expect(XcodeBuildServerManager(
-            executablePath: fixture.url("missing").path
-        ).findExecutable() == nil)
+        #expect(await XcodeBuildServerManager(executablePath: plain.path, io: .disk).findExecutable() == nil)
+        #expect(await XcodeBuildServerManager(executablePath: fixture.url("missing").path, io: .disk).findExecutable() == nil)
+        #expect(await XcodeBuildServerManager(executablePath: fixture.url("tools").path, io: .disk).findExecutable() == nil)
+    }
+
+    /// @brief Without a path of its own, the tool is found on the
+    /// project's host: its PATH, then Homebrew's folders.
+    @Test func findsTheToolOnTheHost() async throws {
+        let (fixture, _) = try makeFixture()
+        let host = DiskProcessHost(environment: ["PATH": fixture.url("tools").path])
+        let manager = XcodeBuildServerManager(io: ProjectIO(fileSystem: DiskProjectFileSystem(), processHost: host))
+        #expect(await manager.findExecutable() == fixture.url("tools/xcode-build-server"))
+        #expect(XcodeBuildServerManager.searchDirectories == ["/opt/homebrew/bin", "/usr/local/bin"])
     }
 
     /// @brief Without the tool, configure reports it is not installed.
     @Test func notInstalled() async throws {
         let fixture = try BuildSystemFixture()
         try fixture.makeDirectory("App.xcodeproj")
-        let manager = XcodeBuildServerManager(
-            executablePath: fixture.url("missing").path
-        )
+        let manager = XcodeBuildServerManager(executablePath: fixture.url("missing").path, io: .disk)
         await #expect(throws: XcodeBuildServerError.self) {
             _ = try await manager.configure(projectURL: fixture.root)
         }

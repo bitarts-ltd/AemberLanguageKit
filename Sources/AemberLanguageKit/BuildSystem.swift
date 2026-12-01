@@ -25,6 +25,11 @@
     test and at most a filter, which Aember checks before a system sees
     it (only given for test, neither starting with "-" nor spanning
     lines).
+
+    Every call that concerns a project gets its I/O (ProjectIO): the
+    providers' detection, and the commands and compilation database
+    through BuildSystemContext.io. A system reads the project's files
+    and runs its tools through it, and its calls are asynchronous.
 */
 
 import Foundation
@@ -165,15 +170,15 @@ public struct BuildProjectConfig: Decodable, Equatable, Sendable {
 
     /// @brief Reads a project's build.json.
     /// @param projectRoot The project folder
+    /// @param fileSystem The project's files
     /// @return The settings, or nil when there is no file
     /// @throws BuildCommandError.invalidConfig when it can't be read
-    public static func load(from projectRoot: URL) throws -> BuildProjectConfig? {
+    public static func load(from projectRoot: URL, fileSystem: any ProjectFileSystem) async throws -> BuildProjectConfig? {
         let url = url(in: projectRoot)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return nil
-        }
         do {
-            let data = try Data(contentsOf: url)
+            guard let data = try await fileSystem.readIfExists(url) else {
+                return nil
+            }
             return try JSONDecoder().decode(BuildProjectConfig.self, from: data)
         } catch {
             throw BuildCommandError.invalidConfig(error.localizedDescription)
@@ -214,9 +219,12 @@ public enum CompilationDatabaseOutput: Equatable, Sendable {
 }
 
 /// @brief What Aember hands a build system's commands and compilation
-/// database. Aember's own systems find their tools in it; a pack's
-/// asks it for the build tools it runs, which tests replace.
-public protocol BuildSystemContext {
+/// database: the project's I/O, and the build tools to run, which
+/// tests replace.
+public protocol BuildSystemContext: Sendable {
+
+    /// The project's files and where its processes run
+    var io: ProjectIO { get }
 
     /// @brief A build tool to run in place of the one found on the
     /// PATH: tests give fake ones.
@@ -266,7 +274,7 @@ public protocol BuildSystem: Equatable, Sendable {
     /// @param context What Aember hands the system
     /// @return The command
     /// @throws BuildCommandError when there is none
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand
 
     /// @brief What the language servers need from this build system.
     /// @details
@@ -286,7 +294,7 @@ extension BuildSystem {
     /// one.
     /// @return Never
     /// @throws BuildCommandError.unsupported
-    public func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    public func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         throw BuildCommandError.unsupported(action: action, system: displayName)
     }
 
@@ -297,10 +305,15 @@ extension BuildSystem {
     }
 
     /// @brief The first of `buildFiles` that exists in a project.
+    /// @detail
+    /// Stats them all in one call.
     /// @param projectURL The project root
+    /// @param fileSystem The project's files
     /// @return The file's URL, nil when none exists
-    public func buildFileURL(in projectURL: URL) -> URL? {
-        buildFiles.map { projectURL.appendingPathComponent($0) }.first { FileManager.default.fileExists(atPath: $0.path) }
+    public func buildFileURL(in projectURL: URL, fileSystem: any ProjectFileSystem) async -> URL? {
+        let urls = buildFiles.map { projectURL.appendingPathComponent($0) }
+        let infos = await fileSystem.infos(at: urls)
+        return urls.first { infos[$0] != nil }
     }
 
     /// @brief Whether another build system is the same as this one.
@@ -327,8 +340,9 @@ public protocol DetectableBuildSystem: BuildSystem {
 
     /// @brief Detects the system in a project root.
     /// @param projectRoot The project root
+    /// @param io The project's I/O
     /// @return The system, nil when the root has none
-    static func detect(in projectRoot: URL) -> Self?
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> Self?
 }
 
 extension DetectableBuildSystem {
@@ -350,15 +364,16 @@ public struct BuildSystemProvider: Sendable {
     /// Python 800, PHP 900.
     public let priority: Int
 
-    /// Detects the system in a project root, nil when it isn't there
-    public let detect: @Sendable (URL) -> (any BuildSystem)?
+    /// Detects the system in a project root, through the project's I/O;
+    /// nil when it isn't there
+    public let detect: @Sendable (URL, ProjectIO) async -> (any BuildSystem)?
 
     /// @brief A provider from a closure.
     /// @param identifier The identifier of the systems it detects
     /// @param priority Lower is asked first
     /// @param detect Detects the system in a project root
     /// @return The provider
-    public init(identifier: String, priority: Int, detect: @escaping @Sendable (URL) -> (any BuildSystem)?) {
+    public init(identifier: String, priority: Int, detect: @escaping @Sendable (URL, ProjectIO) async -> (any BuildSystem)?) {
         self.identifier = identifier
         self.priority = priority
         self.detect = detect
@@ -371,6 +386,6 @@ public struct BuildSystemProvider: Sendable {
     public init<System: DetectableBuildSystem>(_ type: System.Type, priority: Int) {
         self.identifier = System.identifier
         self.priority = priority
-        self.detect = { System.detect(in: $0) }
+        self.detect = { await System.detect(in: $0, io: $1) }
     }
 }

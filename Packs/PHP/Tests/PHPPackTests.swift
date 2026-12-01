@@ -12,6 +12,7 @@
 import Foundation
 import Testing
 import AemberLanguageKit
+import PackTestSupport
 @testable import PHPPack
 
 @Suite struct PHPPackTests {
@@ -29,27 +30,24 @@ import AemberLanguageKit
         #expect(php.docComment == "/**")
     }
 
-    @Test func runsIntelephense() throws {
+    @Test func runsIntelephense() async throws {
         let server = try #require(pack.languageServers.first)
         #expect(server.name == "intelephense")
-        #expect(server.arguments(for: URL(fileURLWithPath: "/p")) == ["--stdio"])
-        #expect(server.searchDirectories.contains { $0.hasSuffix("/.npm-global/bin") })
+        #expect(await server.arguments(for: URL(fileURLWithPath: "/p"), io: .disk) == ["--stdio"])
+        #expect(server.searchDirectories == ToolLocations.npmGlobalDirectories)
     }
 
-    @Test func detectsComposerProjects() throws {
+    @Test func detectsComposerProjects() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("php-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let provider = try #require(pack.buildSystems.first)
         #expect(provider.identifier == "php")
-        #expect(provider.detect(root) == nil)
+        #expect(await provider.detect(root, .disk) == nil)
         try Data("{}".utf8).write(to: root.appendingPathComponent("composer.json"))
-        let system = try #require(provider.detect(root))
-        #expect(throws: BuildCommandError.unsupported(action: .test, system: "PHP/Composer")) {
-            try system.command(for: .test, in: root, config: nil, filter: nil, outputDirectory: root, context: NoContext())
+        let system = try #require(await provider.detect(root, .disk))
+        await #expect(throws: BuildCommandError.unsupported(action: .test, system: "PHP/Composer")) {
+            try await system.command(for: .test, in: root, config: nil, filter: nil, outputDirectory: root, context: DiskBuildContext())
         }
     }
 }
-
-/// @brief A context with nothing in it
-private struct NoContext: BuildSystemContext {}

@@ -26,12 +26,12 @@ struct MakeBuildSystem: DetectableBuildSystem {
         ["Makefile", "makefile", "GNUmakefile"]
     }
 
-    static func detect(in projectRoot: URL) -> MakeBuildSystem? {
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> MakeBuildSystem? {
         let system = MakeBuildSystem()
-        return system.buildFileURL(in: projectRoot) != nil ? system : nil
+        return await system.buildFileURL(in: projectRoot, fileSystem: io.fileSystem) != nil ? system : nil
     }
 
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         if filter != nil {
             throw BuildCommandError.badFilter(PackStrings.text("make test takes no filter; add \"test\" and \"testFilter\" to .aember/build.json to pass one.").localized)
         }
@@ -39,6 +39,6 @@ struct MakeBuildSystem: DetectableBuildSystem {
     }
 
     func compilationDatabase(for projectURL: URL, context: any BuildSystemContext, onOutput: ((String) -> Void)?) async throws -> CompilationDatabaseOutput {
-        .generated(try await MakeGenerator(executablePath: context.toolPath("make")).generate(projectURL: projectURL, onOutput: onOutput))
+        .generated(try await MakeGenerator(executablePath: context.toolPath("make"), io: context.io).generate(projectURL: projectURL, onOutput: onOutput))
     }
 }

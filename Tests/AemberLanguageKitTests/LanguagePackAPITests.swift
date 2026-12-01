@@ -48,6 +48,12 @@ private final class EmptyPack: LanguagePack {
         #expect(!LanguagePackAPI.isCompatible(LanguagePackVersion(0, 3), with: host))
     }
 
+    @Test func thisSDKTakesOnlyItsOwnMajor() {
+        #expect(LanguagePackAPI.version == LanguagePackVersion(1, 0))
+        #expect(LanguagePackAPI.isCompatible(LanguagePackVersion(1, 0)))
+        #expect(!LanguagePackAPI.isCompatible(LanguagePackVersion(0, 2)))
+    }
+
     @Test func laterMajorsTakeOlderMinors() {
         let host = LanguagePackVersion(1, 3)
         #expect(LanguagePackAPI.isCompatible(LanguagePackVersion(1, 0), with: host))

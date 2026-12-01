@@ -27,11 +27,12 @@ struct NPMBackendTests {
 
     static let folder = URL(fileURLWithPath: "/work/web")
 
-    static func graph(folder: URL = folder) throws -> PackageGraph {
-        NPMBackend.graph(
+    static func graph(folder: URL = folder) async throws -> PackageGraph {
+        await NPMBackend.graph(
             manifest: try fixtures.object("npm-package.json"),
             lock: try fixtures.object("npm-package-lock-v3.json"),
-            folder: folder
+            folder: folder,
+            fileSystem: DiskProjectFileSystem()
         )
     }
 
@@ -43,8 +44,8 @@ struct NPMBackendTests {
         #expect(dependencies[2].rule == .requirement("^19.0.0"))
     }
 
-    @Test func lockfileResolvesAsNodeDoes() throws {
-        let graph = try Self.graph()
+    @Test func lockfileResolvesAsNodeDoes() async throws {
+        let graph = try await Self.graph()
         #expect(graph.rootName == "web-app")
         #expect(graph.isResolved)
         #expect(graph.dependencies.map(\.resolvedID) == [
@@ -68,8 +69,8 @@ struct NPMBackendTests {
         #expect(graph.indirectPackages.map(\.version) == ["1.0.2", "1.1.12", "2.0.2", "0.27.0"])
     }
 
-    @Test func linksTakeTheirTarget() throws {
-        let graph = try Self.graph()
+    @Test func linksTakeTheirTarget() async throws {
+        let graph = try await Self.graph()
         let link = try #require(graph.package("node_modules/local-kit"))
         #expect(link.version == "2.0.0")
         #expect(link.source == .path("../local-kit"))
@@ -78,17 +79,21 @@ struct NPMBackendTests {
         #expect(graph.package("../local-kit") == nil)
     }
 
-    @Test func checkoutsOnlyWhenInstalled() throws {
+    @Test func checkoutsOnlyWhenInstalled() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         try temp.write("node_modules/react/package.json", "{}")
-        let graph = try Self.graph(folder: temp.url)
+        let fileSystem = DiskProjectFileSystem()
+        let graph = await NPMBackend.graph(manifest: try fixtures.object("npm-package.json"), lock: try fixtures.object("npm-package-lock-v3.json"), folder: temp.url, fileSystem: fileSystem)
+        // The installed folders are stat-ed in one call
+        #expect(fileSystem.calls("infos") == 1)
+        #expect(fileSystem.calls("info") == 0)
         #expect(graph.package("node_modules/react")?.checkout == temp.url.appendingPathComponent("node_modules/react"))
         #expect(graph.package("node_modules/clsx")?.checkout == nil)
     }
 
-    @Test func withoutALockfile() throws {
-        let graph = NPMBackend.graph(manifest: try fixtures.object("npm-package.json"), lock: nil, folder: Self.folder)
+    @Test func withoutALockfile() async throws {
+        let graph = await NPMBackend.graph(manifest: try fixtures.object("npm-package.json"), lock: nil, folder: Self.folder, fileSystem: DiskProjectFileSystem())
         #expect(!graph.isResolved)
         #expect(graph.packages.isEmpty)
         #expect(graph.dependencies.allSatisfy { $0.resolvedID == nil })
@@ -103,19 +108,19 @@ struct NPMBackendTests {
         #expect(NPMBackend.resolve("y", from: "node_modules/a", in: packages) == nil)
     }
 
-    @Test func readGraphRunsNoTool() throws {
+    @Test func readGraphRunsNoTool() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         let manifest = try temp.write("package.json", try fixtures.text("npm-package.json"))
         try temp.write("package-lock.json", try fixtures.text("npm-package-lock-v3.json"))
         let runner = FakePackageToolRunner()
-        let backend = NPMBackend(manifestURL: manifest, runner: runner)
-        let graph = try backend.readGraph()
+        let backend = NPMBackend(manifestURL: manifest, io: .disk, runner: runner)
+        let graph = try await backend.readGraph()
         #expect(graph.dependencies.count == 6)
         #expect(runner.commands.isEmpty)
         try temp.write("package.json", "not json")
-        #expect(throws: PackageError.unreadable("package.json")) {
-            try backend.readGraph()
+        await #expect(throws: PackageError.unreadable("package.json")) {
+            try await backend.readGraph()
         }
     }
 

@@ -127,4 +127,16 @@ struct MakeImplicitRuleResolverTests {
             fileExists: { $0 == "a.c" }
         ) == nil)
     }
+
+    /// @brief The candidates are every matching rule's prerequisites, so
+    /// one stat answers resolve's questions.
+    @Test func listsEveryMatchingRulesPrerequisites() {
+        let resolver = MakeImplicitRuleResolver(patternRules: [
+            pattern("obj/%.o", ["src/%.c"], "obj"),
+            pattern("%.o", ["%.cpp"], "cpp"),
+            pattern("%.o", ["%.c", "config.h"], "c"),
+        ])
+        #expect(resolver.prerequisiteCandidates(for: entry("src/t.o")) == ["src/t.cpp", "src/t.c", "config.h"])
+        #expect(resolver.prerequisiteCandidates(for: entry("t.h")).isEmpty)
+    }
 }

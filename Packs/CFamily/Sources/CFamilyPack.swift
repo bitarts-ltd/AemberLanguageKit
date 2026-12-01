@@ -92,11 +92,11 @@ final class CFamilyPack: LanguagePack {
                 serverKey: Self.clangdServerKey,
                 installGuidance: PackStrings.text("Install clangd for C/C++/Objective-C support:\n\n  brew install llvm\n\nOr install Xcode Command Line Tools:\n\n  xcode-select --install"),
                 restartTriggers: [.compilationDatabaseChanged],
-                projectArguments: { root, arguments in
+                projectArguments: { root, arguments, _ in
                     arguments + ["--compile-commands-dir=" + root.appendingPathComponent(".aember").path]
                 },
-                prepare: { root in
-                    Self.touchCompilationDatabase(in: root)
+                prepare: { root, io in
+                    await Self.touchCompilationDatabase(in: root, fileSystem: io.fileSystem)
                 }
             ),
         ]
@@ -115,14 +115,18 @@ final class CFamilyPack: LanguagePack {
     /// @details
     /// clangd doesn't always read compile_commands.json properly on a
     /// fresh start, but does once the file has changed; touching it
-    /// works around that.
+    /// works around that. The project's file system has no call that
+    /// only sets a date, so the file's bytes are written back as they
+    /// are, which gives it a new modification date.
     /// @param root The project's root
+    /// @param fileSystem The project's files
     /// @return None
-    static func touchCompilationDatabase(in root: URL) {
-        let path = root.appendingPathComponent(".aember").appendingPathComponent("compile_commands.json").path
-        if FileManager.default.fileExists(atPath: path) {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path)
+    static func touchCompilationDatabase(in root: URL, fileSystem: any ProjectFileSystem) async {
+        let url = root.appendingPathComponent(".aember").appendingPathComponent("compile_commands.json")
+        guard let data = try? await fileSystem.readIfExists(url) else {
+            return
         }
+        _ = try? await fileSystem.write(data, to: url)
     }
 }
 

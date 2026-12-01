@@ -85,7 +85,7 @@ A pack is a Mach-O dynamic library named `<id>.aemberpack`, where
   | `AemberPackID` | required | The identifier: lowercase, no spaces, stable across versions (`zig`, `c-family`). The file is named for it. |
   | `AemberPackName` | required | The name shown in Settings. |
   | `CFBundleShortVersionString` | required | The pack's version, `major.minor.patch`. |
-  | `AemberPackAPIVersion` | required | The SDK version it was built for (`0.2`). |
+  | `AemberPackAPIVersion` | required | The SDK version it was built for (`1.0`). |
   | `CFBundleIdentifier` | required | Its code signing identifier (`com.example.aember.pack.zig`). Aember checks that the signature's identifier matches. |
   | `AemberPackDescription` | | One line about it. |
   | `AemberPackLanguages` | | The names of its languages, for Settings. |
@@ -137,7 +137,10 @@ same: 0.x may break between minor versions. Aember lists a pack it
 won't load and says why.
 
 The SDK is built with library evolution, so from 1.0 a pack keeps
-working in later Aember releases of the same major version.
+working in later Aember releases of the same major version. 1.0 gave
+packs the project's I/O (see [A project's files and
+processes](#a-projects-files-and-processes)); a 0.x pack must be
+built again against it.
 
 ## The pack
 
@@ -166,11 +169,45 @@ time, and keeps no state that the next enable needs. Its code stays
 loaded until Aember quits.
 
 The `LanguagePackContext` gives the pack Aember's version and SDK
-version, a log (Aember's, under the pack's name), the pack's settings
-(`settings(for: .global)`, property-list values Aember keeps), and
-`findExecutable(named:also:)`, which finds a command as Aember finds
-builds' and servers' commands: the usual folders, then the login
-shell's `PATH`, since an app opened from the Finder has a bare one.
+version, a log (Aember's, under the pack's name) and the pack's
+settings (`settings(for: .global)`, property-list values Aember
+keeps). It is the app's, not a project's: what concerns a project
+comes with the call that concerns it.
+
+### A project's files and processes
+
+A project may be on this Mac or, through Aember's editor server, on
+another machine, and each open project may be on a different one. So
+a pack never reads, lists or writes a project's files with
+`FileManager` or `Data(contentsOf:)`, and never starts a tool with
+`Process`. Each call that concerns a project gets its `ProjectIO`
+(`ProjectIO.swift`):
+
+- `fileSystem`, a `ProjectFileSystem` (`ProjectFileSystem.swift`):
+  stat, list, a whole tree, read, write, make folders, move, copy,
+  delete. Every call is asynchronous; ask for many paths in one call
+  (`infos(at:)`, `read(_:)` with an array, `contentsOfDirectories`)
+  rather than one at a time. Missing files throw `CocoaError`'s
+  no-such-file codes; `readIfExists` and `readTextIfExists` read one
+  that may not be there. Paths outside the project, such as the
+  user's `~/.cargo`, are on the same machine and read the same way.
+- `processHost`, a `ProcessHost` (`ProcessHost.swift`): `spawn` with
+  output, error output and the exit as events, `run` to collect them
+  with an optional time limit, `findExecutable(named:also:)` to find a
+  program as Aember finds builds' and servers' commands (the usual
+  folders, then the login shell's `PATH`, on the machine the project
+  is on; `~` and `*` in the extra folders are expanded there), and
+  `environment()`, the host's own, whose `HOME` is the user's home
+  there (`homeDirectory()`).
+
+The calls that get it: `BuildSystemProvider`'s detection and
+`DetectableBuildSystem.detect(in:io:)`; a build system's `command` and
+`compilationDatabase` (`context.io`); a `PackageBackend`, made with
+it (`init(manifestURL:io:runner:)`), and its `manifest(in:fileSystem:)`,
+`addSources(in:io:)` and `searchSource(for:in:io:)`; a language
+server's `locate`, `accepts`, `projectArguments` and `prepare`; and a
+`BuildReportReader`. A pack's own caches, kept for Aember on this Mac
+(the Swift pack's copy of the Swift Package Index), stay outside it.
 
 Each contribution has a `ContributionID` (pack, kind, its own id)
 that stays the same across versions, so a setting can name one.
@@ -266,7 +303,9 @@ unusual, `accepts` refuses a version that can't serve,
 `projectArguments` adds arguments for a project, `prepare` runs before
 the server starts, `initializationOptions` are sent with `initialize`,
 and `restartTriggers` restart it when the project's compilation
-database or build server changes.
+database or build server changes. The four hooks are asynchronous and
+get the project's `ProjectIO`, as the server runs where the project
+is.
 
 ## Code graph
 
@@ -313,10 +352,12 @@ servers need (a compilation database). A pack lists a
 first. Aember's: SwiftPM 100, Cargo 200, CMake 300, Ninja 400, Xcode
 500, Make 600, TypeScript 700, Python 800, PHP 900.
 
-Commands get a `BuildSystemContext`; its `toolPath(_:)` lets tests
-give fake tools, and is nil in Aember. The project's
-`.aember/<identifier>-env` files set the commands' environment
-(`BuildEnvironmentLoader`). The PHP pack's `ComposerBuildSystem` is
+Detection, commands and compilation databases are asynchronous.
+Commands get a `BuildSystemContext`: its `io` is the project's
+`ProjectIO`, and its `toolPath(_:)` lets tests give fake tools, and is
+nil in Aember. The project's `.aember/<identifier>-env` files set the
+commands' environment over the host's own (`BuildEnvironmentLoader`,
+through the project's file system). The PHP pack's `ComposerBuildSystem` is
 the smallest; the C Family pack's CMake, Ninja and Make write
 compilation databases.
 
@@ -364,9 +405,12 @@ view of one manifest: it finds the manifest in a folder, checks its
 tool, reads the dependency graph without the network, makes the
 commands for changes (add, remove, update), checks for newer versions
 (`PackageCheck.swift`), and can search a registry
-(`PackageSearch.swift`). Its tools run through a `PackageToolRunner`,
-which tests replace. The Rust pack's Cargo backend is the simplest
-complete one.
+(`PackageSearch.swift`). It reads through the project's file system
+and its tools run through a `PackageToolRunner`, which tests replace;
+`ProcessPackageToolRunner` runs them on the project's process host.
+Finding the manifest, checking the tool and reading the graph are
+asynchronous. The Rust pack's Cargo backend is the simplest complete
+one.
 
 ## Text
 
@@ -401,11 +445,11 @@ BitArts' packs only. Share yours as the `.aemberpack` file.
 
 | | |
 |---|---|
-| `Sources/AemberLanguageKit/` | The SDK. `LanguagePackAPI.swift`: versions, the entry point and Info.plist keys. `LanguagePack.swift`: the pack, its context and scopes. `LanguageDefinition.swift`, `LanguageServerDefinition.swift`, `CodeGraphRules.swift`. `BuildSystem.swift` and the compilation database types; `BuildRecords.swift`, output parsers and report readers. `PackageModel.swift`, `PackageBackend.swift`, `PackageSearch.swift`, `PackageCheck.swift`. `LocalizedText.swift`, `ToolLocations.swift` (where npm and Cargo install tools), `ExecutableFinder.swift`, `BuildEnvironmentLoader.swift`. |
+| `Sources/AemberLanguageKit/` | The SDK. `LanguagePackAPI.swift`: versions, the entry point and Info.plist keys. `LanguagePack.swift`: the pack, its context and scopes. `LanguageDefinition.swift`, `LanguageServerDefinition.swift`, `CodeGraphRules.swift`. `BuildSystem.swift` and the compilation database types; `BuildRecords.swift`, output parsers and report readers. `PackageModel.swift`, `PackageBackend.swift`, `PackageSearch.swift`, `PackageCheck.swift`. `LocalizedText.swift`, `ToolLocations.swift` (where npm and Cargo install tools), `BuildEnvironmentLoader.swift`. `ProjectIO.swift`, `ProjectFileSystem.swift`, `ProcessHost.swift`: a project's files and processes. |
 | `Packs/<Name>/` | The packs Aember includes: PHP, Python, Rust, TypeScript, C Family and Swift. |
 | `Template/` | A pack to start from, with its own `Package.swift` for its tests. |
 | `Scripts/` | `build-xcframework.sh`, `build-pack.sh`, `check-pack.sh`, `vendor-grammar.py`, `embed-queries.py`, `pack-strings.py`. |
-| `Tests/` | The SDK's tests, and `PackTestSupport`, which the included packs' tests share. |
+| `Tests/` | The SDK's tests, and `PackTestSupport`, which the included packs' tests share: temporary folders, fake tools, and `ProjectIO.disk` (`DiskProjectIO.swift`), a `ProjectIO` on this Mac's disk and processes that can count its calls. |
 
 The SDK is one dynamic library built with library evolution, in Swift
 5 mode for now. It has no `NSLocalizedString`: Aember words its own

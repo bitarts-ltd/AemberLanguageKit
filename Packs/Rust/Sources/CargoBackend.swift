@@ -11,8 +11,11 @@
     downloaded), and the resolved graph from Cargo.lock, read here.
     Registry crates are found in Cargo's registry sources
     ($CARGO_HOME/registry/src), git ones in its git checkouts, path ones
-    where the manifest says. The parsers are static so tests feed them
-    saved output.
+    where the manifest says. Everything is read on the project's host:
+    Cargo's home from the host's environment, the lockfile and the
+    checkouts' folders through its file system, the folders listed a
+    level at a time in one call each (CargoCheckouts). The parsers and
+    the graph are static and pure so tests feed them saved output.
 
     A workspace's members (the other packages cargo metadata lists)
     are the graph's members, each with its own dependencies, resolved
@@ -50,16 +53,17 @@ final class CargoBackend: PackageBackend {
         CratesIOSearch()
     }
 
-    static func manifest(in folder: URL) -> URL? {
-        let url = folder.appendingPathComponent("Cargo.toml")
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    static func manifest(in folder: URL, fileSystem: any ProjectFileSystem) async -> URL? {
+        await manifest(named: "Cargo.toml", in: folder, fileSystem: fileSystem)
     }
 
     let manifestURL: URL
+    let io: ProjectIO
     let runner: PackageToolRunner
 
-    init(manifestURL: URL, runner: PackageToolRunner) {
+    init(manifestURL: URL, io: ProjectIO, runner: PackageToolRunner) {
         self.manifestURL = manifestURL
+        self.io = io
         self.runner = runner
     }
 
@@ -67,25 +71,18 @@ final class CargoBackend: PackageBackend {
         [folder.appendingPathComponent("Cargo.lock")]
     }
 
-    func checkTool() -> PackageToolStatus {
-        runner.find(Self.toolName).map { .available($0) } ?? .missing
+    func checkTool() async -> PackageToolStatus {
+        await runner.find(Self.toolName).map { .available($0) } ?? .missing
     }
 
-    func readGraph() throws -> PackageGraph {
-        let metadata = try Self.parseMetadata(
-            runTool(runner, ["metadata", "--format-version", "1", "--no-deps", "--offline"]),
-            manifest: manifestURL
-        )
-        let lockURL = lockfileURLs[0]
-        var lock: [LockPackage]?
-        if let text = try? String(contentsOf: lockURL, encoding: .utf8) {
-            lock = Self.parseLock(text)
+    func readGraph() async throws -> PackageGraph {
+        let metadata = try Self.parseMetadata(await runTool(runner, ["metadata", "--format-version", "1", "--no-deps", "--offline"]), manifest: manifestURL)
+        let lock = await fileSystem.readTextIfExists(lockfileURLs[0]).map(Self.parseLock)
+        var checkouts = CargoCheckouts()
+        if lock != nil, let home = await Self.cargoHome(on: io.processHost) {
+            checkouts = await Self.checkouts(cargoHome: home, fileSystem: fileSystem)
         }
-        return Self.graph(
-            metadata: metadata,
-            lock: lock,
-            cargoHome: Self.cargoHome()
-        )
+        return Self.graph(metadata: metadata, lock: lock, checkouts: checkouts)
     }
 
     func declarationLine(of dependency: PackageDependency, in manifest: String) -> Int? {
@@ -194,14 +191,55 @@ final class CargoBackend: PackageBackend {
         graph.dependency(named: name)?.resolvedID.flatMap { graph.package($0)?.name } ?? name
     }
 
-    /// @brief Cargo's home: $CARGO_HOME, else ~/.cargo.
-    /// @return The folder
-    static func cargoHome() -> URL {
-        if let home = ProcessInfo.processInfo.environment["CARGO_HOME"], !home.isEmpty {
-            return URL(fileURLWithPath: home)
+    /// @brief Cargo's home on a host: $CARGO_HOME, else ~/.cargo.
+    /// @param host The project's host
+    /// @return The folder, or nil when the host has neither
+    static func cargoHome(on host: any ProcessHost) async -> URL? {
+        let environment = await host.environment()
+        if let home = environment["CARGO_HOME"], !home.isEmpty {
+            return URL(fileURLWithPath: home, isDirectory: true)
         }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cargo")
+        guard let home = environment["HOME"], !home.isEmpty else { return nil }
+        return URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent(".cargo")
+    }
+
+    // MARK: - Checkouts
+
+    /// @brief The folders Cargo keeps crates' sources in, as listed
+    struct CargoCheckouts: Equatable {
+
+        /// Each registry's source folder (registry/src/<index>) with the
+        /// names of the crates' folders in it ("serde-1.0.200")
+        var registrySources: [URL: Set<String>] = [:]
+
+        /// Each repository's checkout folder (git/checkouts/<name>-<hash>)
+        /// with the names of the revisions' folders in it
+        var gitCheckouts: [URL: Set<String>] = [:]
+    }
+
+    /// @brief Lists Cargo's source folders, a level at a time, one call
+    /// each.
+    /// @param cargoHome Cargo's home
+    /// @param fileSystem The host's files
+    /// @return The listings; empty where nothing is there
+    static func checkouts(cargoHome: URL, fileSystem: any ProjectFileSystem) async -> CargoCheckouts {
+        let registry = cargoHome.appendingPathComponent("registry/src")
+        let git = cargoHome.appendingPathComponent("git/checkouts")
+        let top = await fileSystem.contentsOfDirectories(at: [registry, git])
+        let registryFolders = (top[registry] ?? []).filter(\.info.isDirectory).map(\.url)
+        let gitFolders = (top[git] ?? []).filter(\.info.isDirectory).map(\.url)
+        let listings = await fileSystem.contentsOfDirectories(at: registryFolders + gitFolders)
+        func names(_ folder: URL) -> Set<String> {
+            Set((listings[folder] ?? []).filter(\.info.isDirectory).map(\.name))
+        }
+        var checkouts = CargoCheckouts()
+        for folder in registryFolders {
+            checkouts.registrySources[folder] = names(folder)
+        }
+        for folder in gitFolders {
+            checkouts.gitCheckouts[folder] = names(folder)
+        }
+        return checkouts
     }
 
     // MARK: - cargo metadata
@@ -467,13 +505,9 @@ final class CargoBackend: PackageBackend {
     /// package of that name.
     /// @param metadata The root package
     /// @param lock Cargo.lock's packages, nil without the file
-    /// @param cargoHome Cargo's home, for finding sources
+    /// @param checkouts Cargo's source folders, for finding sources
     /// @return The graph
-    static func graph(
-        metadata: Metadata,
-        lock: [LockPackage]?,
-        cargoHome: URL
-    ) -> PackageGraph {
+    static func graph(metadata: Metadata, lock: [LockPackage]?, checkouts: CargoCheckouts) -> PackageGraph {
         guard let lock else {
             var graph = PackageGraph(
                 rootName: metadata.name,
@@ -503,10 +537,7 @@ final class CargoBackend: PackageBackend {
         let rootPackages = lock.filter { $0.source == nil && roots.contains($0.id) }
         let rootIDs = rootPackages.flatMap(\.dependencies).compactMap(resolve)
         let membersByName = Dictionary(metadata.members.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-        let registrySources = (try? FileManager.default.contentsOfDirectory(
-            at: cargoHome.appendingPathComponent("registry/src"),
-            includingPropertiesForKeys: nil
-        )) ?? []
+        let registrySources = checkouts.registrySources.sorted { $0.key.path < $1.key.path }
         let directPaths = Dictionary(
             metadata.dependencies.compactMap { dependency -> (String, String)? in
                 // A path dependency's location is its folder; others'
@@ -534,13 +565,12 @@ final class CargoBackend: PackageBackend {
                     resolved.checkout = gitCheckout(
                         name: URL(string: url)?.deletingPathExtension().lastPathComponent ?? package.name,
                         revision: revision,
-                        cargoHome: cargoHome
+                        checkouts: checkouts
                     )
                 } else {
                     resolved.source = .registry(source.replacingOccurrences(of: "registry+", with: ""))
-                    resolved.checkout = registrySources
-                        .map { $0.appendingPathComponent("\(package.name)-\(package.version)") }
-                        .first { FileManager.default.fileExists(atPath: $0.path) }
+                    let folder = "\(package.name)-\(package.version)"
+                    resolved.checkout = registrySources.first { $0.value.contains(folder) }?.key.appendingPathComponent(folder)
                 }
             } else if let member = membersByName[package.name], member.version == package.version {
                 resolved.source = .path(member.path)
@@ -606,19 +636,12 @@ final class CargoBackend: PackageBackend {
     /// git/checkouts/<name>-<hash>/<short revision>.
     /// @param name The repository's name
     /// @param revision The revision
-    /// @param cargoHome Cargo's home
+    /// @param checkouts Cargo's source folders
     /// @return The checkout, or nil if not found
-    static func gitCheckout(name: String, revision: String?, cargoHome: URL) -> URL? {
+    static func gitCheckout(name: String, revision: String?, checkouts: CargoCheckouts) -> URL? {
         guard let revision else { return nil }
-        let checkouts = cargoHome.appendingPathComponent("git/checkouts")
-        let folders = (try? FileManager.default.contentsOfDirectory(
-            at: checkouts,
-            includingPropertiesForKeys: nil
-        )) ?? []
         let short = String(revision.prefix(7))
-        return folders.filter { $0.lastPathComponent.hasPrefix(name + "-") }
-            .map { $0.appendingPathComponent(short) }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
+        return checkouts.gitCheckouts.sorted { $0.key.path < $1.key.path }.first { $0.key.lastPathComponent.hasPrefix(name + "-") && $0.value.contains(short) }?.key.appendingPathComponent(short)
     }
 
     // MARK: - The Declaration

@@ -153,6 +153,19 @@ public enum ProjectFileSystemError: Error, Equatable, Sendable {
 
     /// A write's file changed since it was read
     case changedSinceRead(URL)
+
+    /// @brief Whether an error says nothing is at the path.
+    /// @param error The error a call threw
+    /// @return True for CocoaError's no-such-file codes and ENOENT
+    public static func isNoSuchFile(_ error: Error) -> Bool {
+        if let error = error as? CocoaError {
+            return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+        }
+        if let error = error as? POSIXError {
+            return error.code == .ENOENT
+        }
+        return false
+    }
 }
 
 // MARK: - Watching
@@ -336,6 +349,26 @@ extension ProjectFileSystem {
             throw CocoaError(.fileReadInapplicableStringEncoding, userInfo: [NSURLErrorKey: url])
         }
         return text
+    }
+
+    /// @brief Reads a file that may not be there.
+    /// @param url The file
+    /// @return Its bytes, or nil when nothing is there
+    /// @throws When it is there but can't be read
+    public func readIfExists(_ url: URL) async throws -> Data? {
+        do {
+            return try await read(url)
+        } catch let error where ProjectFileSystemError.isNoSuchFile(error) {
+            return nil
+        }
+    }
+
+    /// @brief Reads a UTF-8 text file that may not be there.
+    /// @param url The file
+    /// @return Its text, or nil when nothing is there or it isn't UTF-8
+    /// or can't be read
+    public func readTextIfExists(_ url: URL) async -> String? {
+        (try? await readIfExists(url)).flatMap { $0 }.flatMap { String(data: $0, encoding: .utf8) }
     }
 
     /// @brief Writes a UTF-8 text file atomically.

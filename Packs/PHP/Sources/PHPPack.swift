@@ -65,7 +65,7 @@ final class PHPPack: LanguagePack {
                 executable: "intelephense",
                 arguments: ["--stdio"],
                 languages: ["php"],
-                searchDirectories: ToolLocations.npmGlobalDirectories(),
+                searchDirectories: ToolLocations.npmGlobalDirectories,
                 installGuidance: PackStrings.text("Install intelephense for PHP support:\n\n  npm install -g intelephense")
             ),
         ]
@@ -89,9 +89,9 @@ struct ComposerBuildSystem: DetectableBuildSystem {
         ["composer.json"]
     }
 
-    static func detect(in projectRoot: URL) -> ComposerBuildSystem? {
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> ComposerBuildSystem? {
         let system = ComposerBuildSystem()
-        return system.buildFileURL(in: projectRoot) != nil ? system : nil
+        return await system.buildFileURL(in: projectRoot, fileSystem: io.fileSystem) != nil ? system : nil
     }
 }
 

@@ -8,9 +8,9 @@
     - A language: Swift (.swift, swift scripts), with tree-sitter-swift
       compiled in (Grammar/src) and Aember's highlights query for it
       (Queries/).
-    - A language server: sourcekit-lsp, found where Xcode or the
-      Command Line Tools put it (/usr/bin, `xcrun --find`, Xcode's
-      default toolchain). A Swift package needs nothing more; another
+    - A language server: sourcekit-lsp, found on the project's host
+      where Xcode or the Command Line Tools put it (/usr/bin, `xcrun
+      --find`, Xcode's default toolchain). A Swift package needs nothing more; another
       project without xcode-build-server's buildServer.json is told to
       read the compilation database in .aember. It restarts when
       xcode-build-server is configured.
@@ -73,9 +73,9 @@ final class SwiftPack: LanguagePack {
                 languages: ["swift"],
                 installGuidance: PackStrings.text("sourcekit-lsp is included with Xcode.\n\nInstall Xcode from the App Store, or install Command Line Tools:\n\n  xcode-select --install"),
                 restartTriggers: [.buildServerConfigured],
-                locate: { Self.locateSourceKitLSP() },
-                projectArguments: { root, arguments in
-                    Self.sourceKitArguments(arguments, for: root)
+                locate: { io in await Self.locateSourceKitLSP(io: io) },
+                projectArguments: { root, arguments, io in
+                    await Self.sourceKitArguments(arguments, for: root, fileSystem: io.fileSystem)
                 }
             ),
         ]
@@ -105,30 +105,34 @@ final class SwiftPack: LanguagePack {
     /// Where Xcode's default toolchain keeps sourcekit-lsp
     static let xcodeSourceKitLSP = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp"
 
-    /// @brief Finds sourcekit-lsp: /usr/bin's (the active toolchain's),
-    /// else the one `xcrun --find` names, else Xcode's default
-    /// toolchain's.
+    /// Where the active toolchain's sourcekit-lsp is
+    static let usrBinSourceKitLSP = "/usr/bin/sourcekit-lsp"
+
+    /// @brief Finds sourcekit-lsp on the project's host: /usr/bin's
+    /// (the active toolchain's), else the one `xcrun --find` names, else
+    /// Xcode's default toolchain's.
+    /// @param io The project's I/O
+    /// @param usrBin The active toolchain's path; tests give their own
+    /// @param xcode Xcode's default toolchain's path; tests give their
+    /// own
     /// @return Its URL, or nil when none is installed
-    static func locateSourceKitLSP() -> URL? {
-        let fileManager = FileManager.default
-        if fileManager.isExecutableFile(atPath: "/usr/bin/sourcekit-lsp") {
-            return URL(fileURLWithPath: "/usr/bin/sourcekit-lsp")
+    static func locateSourceKitLSP(io: ProjectIO, usrBin: String = usrBinSourceKitLSP, xcode: String = xcodeSourceKitLSP) async -> URL? {
+        let fixed = [usrBin, xcode].map { URL(fileURLWithPath: $0) }
+        let infos = await io.fileSystem.infos(at: fixed)
+        func isExecutable(_ info: ProjectFileInfo?) -> Bool {
+            info.map { !$0.isDirectory && $0.isExecutable } ?? false
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["--find", "sourcekit-lsp"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        if (try? process.run()) != nil {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if process.terminationStatus == 0, !path.isEmpty, fileManager.isExecutableFile(atPath: path) {
+        if isExecutable(infos[fixed[0]]) {
+            return fixed[0]
+        }
+        let launch = ProcessLaunch(executable: URL(fileURLWithPath: "/usr/bin/xcrun"), arguments: ["--find", "sourcekit-lsp"], errorOutput: .discarded)
+        if let result = try? await io.processHost.run(launch), result.status == 0 {
+            let path = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !path.isEmpty, isExecutable(try? await io.fileSystem.info(at: URL(fileURLWithPath: path))) {
                 return URL(fileURLWithPath: path)
             }
         }
-        return fileManager.isExecutableFile(atPath: xcodeSourceKitLSP) ? URL(fileURLWithPath: xcodeSourceKitLSP) : nil
+        return isExecutable(infos[fixed[1]]) ? fixed[1] : nil
     }
 
     /// @brief sourcekit-lsp's arguments for a project: a Swift package,
@@ -136,12 +140,12 @@ final class SwiftPack: LanguagePack {
     /// needs none; another reads the compilation database in .aember.
     /// @param arguments The server's arguments
     /// @param root The project's root
+    /// @param fileSystem The project's files
     /// @return The arguments
-    static func sourceKitArguments(_ arguments: [String], for root: URL) -> [String] {
-        let fileManager = FileManager.default
-        let isPackage = fileManager.fileExists(atPath: root.appendingPathComponent("Package.swift").path)
-        let hasBuildServer = fileManager.fileExists(atPath: root.appendingPathComponent("buildServer.json").path)
-        return isPackage || hasBuildServer ? arguments : arguments + ["--compilation-db-search-path=.aember"]
+    static func sourceKitArguments(_ arguments: [String], for root: URL, fileSystem: any ProjectFileSystem) async -> [String] {
+        let marks = [root.appendingPathComponent("Package.swift"), root.appendingPathComponent("buildServer.json")]
+        let found = await fileSystem.infos(at: marks)
+        return found.isEmpty ? arguments + ["--compilation-db-search-path=.aember"] : arguments
     }
 }
 
@@ -158,7 +162,8 @@ extension SwiftPMBackend {
     /// The Swift Package Index's list, shared so it's read once
     static let packageIndex = SwiftPackageIndexSearch()
 
-    /// @brief The Swift Package Index, for the Add Package sheet.
+    /// @brief The Swift Package Index, for the Add Package sheet when no
+    /// project is given: it lists no git tags.
     /// @return The source
     static func searchSource() -> PackageSearchSource? {
         packageIndex
@@ -167,23 +172,26 @@ extension SwiftPMBackend {
     /// @brief Search, a git URL and a folder, and a registry identity
     /// when SwiftPM is set up with a registry.
     /// @param folder The package's folder
+    /// @param io The project's I/O, for the registries
     /// @return The sources
-    static func addSources(in folder: URL) -> [PackageAddSource] {
-        SwiftRegistryConfiguration.load(for: folder).isEmpty ? [.search, .url, .folder] : PackageAddSource.allCases
+    static func addSources(in folder: URL, io: ProjectIO) async -> [PackageAddSource] {
+        await SwiftRegistryConfiguration.load(for: folder, io: io).isEmpty ? [.search, .url, .folder] : PackageAddSource.allCases
     }
 
     /// @brief The Swift Package Index for a search or a URL (whose
     /// versions it knows), the registries for an identity, none for a
     /// folder.
     /// @param source The source
-    /// @param folder The package's folder, for its registries
+    /// @param folder The package's folder, for its registries and where
+    /// git lists tags
+    /// @param io The project's I/O
     /// @return The search source
-    static func searchSource(for source: PackageAddSource, in folder: URL) -> PackageSearchSource? {
+    static func searchSource(for source: PackageAddSource, in folder: URL, io: ProjectIO) async -> PackageSearchSource? {
         switch source {
         case .search, .url:
-            return packageIndex
+            return SwiftProjectPackageSearch(index: packageIndex, runner: ProcessPackageToolRunner(processHost: io.processHost), folder: folder)
         case .registry:
-            return SwiftRegistrySearch(configuration: SwiftRegistryConfiguration.load(for: folder))
+            return SwiftRegistrySearch(configuration: await SwiftRegistryConfiguration.load(for: folder, io: io))
         case .folder:
             return nil
         }

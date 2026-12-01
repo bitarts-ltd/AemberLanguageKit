@@ -9,10 +9,8 @@
 import Foundation
 import Testing
 import AemberLanguageKit
+import PackTestSupport
 @testable import PythonPack
-
-/// @brief A context with nothing in it
-private struct NoContext: BuildSystemContext {}
 
 @Suite struct PythonPackTests {
 
@@ -28,26 +26,26 @@ private struct NoContext: BuildSystemContext {}
         #expect(pack.languageServers.map(\.name) == ["pylsp"])
     }
 
-    @Test func testsWithPytestAndHasNoBuild() throws {
+    @Test func testsWithPytestAndHasNoBuild() async throws {
         let system = PythonBuildSystem()
-        let test = try system.command(for: .test, in: output, config: nil, filter: "adds", outputDirectory: output, context: NoContext())
+        let test = try await system.command(for: .test, in: output, config: nil, filter: "adds", outputDirectory: output, context: DiskBuildContext())
         #expect(test.steps.map { [$0.executable] + $0.arguments } == [["pytest", "--junitxml=/tmp/out/junit.xml", "-k", "adds"]])
         #expect(test.report == BuildReportFile(URL(fileURLWithPath: "/tmp/out/junit.xml"), format: BuildReportFile.junit))
-        let all = try system.command(for: .test, in: output, config: nil, filter: nil, outputDirectory: output, context: NoContext())
+        let all = try await system.command(for: .test, in: output, config: nil, filter: nil, outputDirectory: output, context: DiskBuildContext())
         #expect(all.steps.first?.arguments == ["--junitxml=/tmp/out/junit.xml"])
-        #expect(throws: BuildCommandError.self) {
-            try system.command(for: .build, in: output, config: nil, filter: nil, outputDirectory: output, context: NoContext())
+        await #expect(throws: BuildCommandError.self) {
+            try await system.command(for: .build, in: output, config: nil, filter: nil, outputDirectory: output, context: DiskBuildContext())
         }
     }
 
-    @Test func detectsItsMarkers() throws {
+    @Test func detectsItsMarkers() async throws {
         for marker in ["pyproject.toml", "setup.py", "setup.cfg"] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("py-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
-            #expect(PythonBuildSystem.detect(in: root) == nil)
+            #expect(await PythonBuildSystem.detect(in: root, io: .disk) == nil)
             try Data().write(to: root.appendingPathComponent(marker))
-            #expect(PythonBuildSystem.detect(in: root) != nil)
+            #expect(await PythonBuildSystem.detect(in: root, io: .disk) != nil)
         }
     }
 }

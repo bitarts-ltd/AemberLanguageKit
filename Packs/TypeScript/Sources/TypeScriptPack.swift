@@ -93,7 +93,7 @@ final class TypeScriptPack: LanguagePack {
     }
 
     var languageServers: [LanguageServerDefinition] {
-        let npm = ToolLocations.npmGlobalDirectories()
+        let npm = ToolLocations.npmGlobalDirectories
         return [
             LanguageServerDefinition(
                 name: "tsc",
@@ -103,7 +103,7 @@ final class TypeScriptPack: LanguagePack {
                 priority: 0,
                 searchDirectories: npm,
                 installGuidance: PackStrings.text("Install TypeScript 7 or later for TypeScript/JavaScript support; its tsc includes a language server:\n\n  brew install typescript\n\nOr via npm:\n\n  npm install -g typescript"),
-                accepts: { Self.isNativeLanguageServer($0) }
+                accepts: { await Self.isNativeLanguageServer($0, on: $1.processHost) }
             ),
             LanguageServerDefinition(
                 name: "typescript-language-server",
@@ -139,32 +139,20 @@ final class TypeScriptPack: LanguagePack {
     /// don't, so an older one counts as not installed and
     /// typescript-language-server is tried instead.
     /// @param url The tsc found
+    /// @param host The project's host, where tsc runs
     /// @return True when `tsc --version` says 7 or later
-    static func isNativeLanguageServer(_ url: URL) -> Bool {
-        let process = Process()
-        process.executableURL = url
-        process.arguments = ["--version"]
+    static func isNativeLanguageServer(_ url: URL, on host: any ProcessHost) async -> Bool {
         // tsc is a Node script (#!/usr/bin/env node): run it with its
         // folder on PATH, as the server itself runs
-        var environment = ProcessInfo.processInfo.environment
-        let folder = url.deletingLastPathComponent().path
-        let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        environment["PATH"] = path.split(separator: ":").contains { $0 == folder } ? path : folder + ":" + path
-        process.environment = environment
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        // A process that never ran has no termination status to read
-        guard (try? process.run()) != nil else {
-            return false
-        }
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        process.waitUntilExit()
-        guard process.terminationStatus == 0, let major = typeScriptMajorVersion(from: output) else {
+        let launch = ProcessLaunch(executable: url, arguments: ["--version"], pathPrefix: [url.deletingLastPathComponent().path], errorOutput: .discarded)
+        guard let result = try? await host.run(launch, timeout: versionTimeout), result.status == 0, let major = typeScriptMajorVersion(from: String(decoding: result.output, as: UTF8.self)) else {
             return false
         }
         return major >= minimumNativeTypeScriptVersion
     }
+
+    /// The most seconds `tsc --version` gets
+    static let versionTimeout: TimeInterval = 30
 
     /// @brief Parse the major version from `tsc --version` output.
     /// @param output The output, e.g. "Version 7.0.2"

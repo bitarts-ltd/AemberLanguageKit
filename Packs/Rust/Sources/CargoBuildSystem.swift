@@ -25,12 +25,12 @@ struct CargoBuildSystem: DetectableBuildSystem {
         ["Cargo.toml"]
     }
 
-    static func detect(in projectRoot: URL) -> CargoBuildSystem? {
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> CargoBuildSystem? {
         let system = CargoBuildSystem()
-        return system.buildFileURL(in: projectRoot) != nil ? system : nil
+        return await system.buildFileURL(in: projectRoot, fileSystem: io.fileSystem) != nil ? system : nil
     }
 
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         if action == .build {
             return single("cargo", ["build", "--message-format=json"])
         }

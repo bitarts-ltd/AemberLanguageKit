@@ -44,31 +44,30 @@ struct XcodeProjectLookupTests {
 
     /// @brief A folder's bundles, and the one container to build: the
     /// workspace over the project.
-    @Test func bundlesAndContainer() throws {
+    @Test func bundlesAndContainer() async throws {
         let fixture = try BuildSystemFixture()
-        #expect(XcodeProjectLookup.container(in: fixture.root) == nil)
+        let files = DiskProjectFileSystem()
+        #expect(await XcodeProjectLookup.container(in: fixture.root, fileSystem: files) == nil)
 
         try fixture.makeDirectory("B.xcodeproj")
         try fixture.makeDirectory("A.xcodeproj")
-        let projectOnly = try #require(
-            XcodeProjectLookup.container(in: fixture.root)
-        )
+        let projectOnly = try #require(await XcodeProjectLookup.container(in: fixture.root, fileSystem: files))
         #expect(projectOnly.workspace == nil)
         #expect(projectOnly.project == "A.xcodeproj")
 
         try fixture.makeDirectory("W.xcworkspace")
-        let bundles = XcodeProjectLookup.bundles(in: fixture.root)
+        let bundles = await XcodeProjectLookup.bundles(in: fixture.root, fileSystem: files)
         #expect(bundles.workspace == "W.xcworkspace")
         #expect(bundles.project == "A.xcodeproj")
-        let both = try #require(XcodeProjectLookup.container(in: fixture.root))
+        let both = try #require(await XcodeProjectLookup.container(in: fixture.root, fileSystem: files))
         #expect(both.workspace == "W.xcworkspace")
         #expect(both.project == nil)
     }
 
     /// @brief A folder that can't be read has no bundles.
-    @Test func missingFolder() throws {
+    @Test func missingFolder() async throws {
         let fixture = try BuildSystemFixture()
-        let bundles = XcodeProjectLookup.bundles(in: fixture.url("missing"))
+        let bundles = await XcodeProjectLookup.bundles(in: fixture.url("missing"), fileSystem: DiskProjectFileSystem())
         #expect(bundles.workspace == nil)
         #expect(bundles.project == nil)
     }
@@ -103,7 +102,7 @@ struct XcodeProjectLookupTests {
     /// @brief Listing runs xcodebuild -list -json for the workspace in
     /// the project folder, with the project's xcode environment, and
     /// picks the scheme named like the workspace.
-    @Test func listsWithXcodebuild() throws {
+    @Test func listsWithXcodebuild() async throws {
         let fixture = try BuildSystemFixture()
         try fixture.write(".aember/xcode-env", "LOOKUP_TEST=from-env\n")
         let xcodebuild = try fixture.writeScript("tools/xcodebuild", """
@@ -111,9 +110,10 @@ struct XcodeProjectLookupTests {
             printf '%s\\n' "$PWD" "$LOOKUP_TEST" > "\(fixture.url("env.txt").path)"
             echo '{"workspace":{"name":"App","schemes":["AppTests","App"]}}'
             """)
-        let lookup = XcodeProjectLookup(xcodebuildPath: xcodebuild.path)
+        let host = DiskProcessHost()
+        let lookup = XcodeProjectLookup(xcodebuildPath: xcodebuild.path, io: ProjectIO(fileSystem: DiskProjectFileSystem(), processHost: host))
 
-        #expect(lookup.scheme(
+        #expect(await lookup.scheme(
             in: fixture.root,
             workspace: "App.xcworkspace",
             project: "App.xcodeproj"
@@ -126,23 +126,24 @@ struct XcodeProjectLookupTests {
             URL(fileURLWithPath: String($0)).resolvingSymlinksInPath()
         } == fixture.root.resolvingSymlinksInPath())
 
-        _ = lookup.schemes(in: fixture.root, workspace: nil, project: "App.xcodeproj")
+        _ = await lookup.schemes(in: fixture.root, workspace: nil, project: "App.xcodeproj")
         #expect(try fixture.read("args.txt")
             == "-list\n-json\n-project\nApp.xcodeproj\n")
+        // Run on the project's host
+        #expect(host.launches.count == 2)
+        #expect(host.launches.allSatisfy { $0.executable == xcodebuild && $0.directory == fixture.root })
     }
 
     /// @brief A failing or missing xcodebuild lists no schemes.
-    @Test func listingFails() throws {
+    @Test func listingFails() async throws {
         let fixture = try BuildSystemFixture()
         let failing = try fixture.writeScript(
             "tools/xcodebuild", "echo 'xcodebuild: error' >&2; exit 66"
         )
-        #expect(XcodeProjectLookup(xcodebuildPath: failing.path).schemes(
+        #expect(await XcodeProjectLookup(xcodebuildPath: failing.path, io: .disk).schemes(
             in: fixture.root, workspace: nil, project: "App.xcodeproj"
         ).isEmpty)
-        #expect(XcodeProjectLookup(
-            xcodebuildPath: fixture.url("tools/missing").path
-        ).scheme(in: fixture.root, workspace: nil, project: "App.xcodeproj")
+        #expect(await XcodeProjectLookup(xcodebuildPath: fixture.url("tools/missing").path, io: .disk).scheme(in: fixture.root, workspace: nil, project: "App.xcodeproj")
             == nil)
     }
 }

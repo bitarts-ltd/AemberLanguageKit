@@ -19,10 +19,11 @@ import AemberLanguageKit
 extension SwiftPMBackend {
 
     func check(graph: PackageGraph, http: PackageHTTP) async -> PackageCheckResult {
-        let registries = SwiftRegistryConfiguration.load(for: folder)
+        let registries = await SwiftRegistryConfiguration.load(for: folder, io: io)
         let runner = runner
+        let folder = folder
         let found = await PackageCheckRunner.updates(of: graph.packages, in: graph) { package in
-            try await Self.versions(of: package, registries: registries, http: http, runner: runner)
+            try await Self.versions(of: package, registries: registries, http: http, runner: runner, folder: folder)
         }
         var result = PackageCheckResult(date: Date(), updates: found.updates)
         if let problem = PackageCheckRunner.failedProblem(found.failed, format: PackStrings.text("Couldn’t list the versions of %@.").localized) {
@@ -37,6 +38,7 @@ extension SwiftPMBackend {
     /// @param registries The registries SwiftPM is set up with
     /// @param http The client
     /// @param runner Runs git
+    /// @param folder The package's folder, where git runs
     /// @return The versions, or nil for a package pinned to a branch or
     /// revision, or on disk
     /// @throws When they couldn't be listed
@@ -44,12 +46,13 @@ extension SwiftPMBackend {
         of package: ResolvedPackage,
         registries: SwiftRegistryConfiguration,
         http: PackageHTTP,
-        runner: PackageToolRunner
+        runner: PackageToolRunner,
+        folder: URL
     ) async throws -> (versions: [String], latest: String?)? {
         guard package.version != nil else { return nil }
         switch package.source {
         case .git(let url):
-            let tags = try await Task.detached { try GitTags.versions(of: url, runner: runner) }.value
+            let tags = try await GitTags.versions(of: url, runner: runner, in: folder)
             return (tags, nil)
         case .registry:
             let source = SwiftRegistrySearch(configuration: registries, http: http)

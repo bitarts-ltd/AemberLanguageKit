@@ -44,7 +44,7 @@ struct CMakeGeneratorTests {
         let fixture = try BuildSystemFixture()
         try fixture.write("CMakeLists.txt", "project(Test C)\n")
         let cmake = try fixture.writeScript("tools/cmake", script)
-        return (fixture, CMakeGenerator(executablePath: cmake.path))
+        return (fixture, CMakeGenerator(executablePath: cmake.path, io: .disk))
     }
 
     /// @brief Generation creates the build directory, runs cmake there,
@@ -146,9 +146,7 @@ struct CMakeGeneratorTests {
     /// @brief A missing cmake executable fails configuration.
     @Test func missingExecutableFails() async throws {
         let fixture = try BuildSystemFixture()
-        let generator = CMakeGenerator(
-            executablePath: fixture.url("no-such-cmake").path
-        )
+        let generator = CMakeGenerator(executablePath: fixture.url("no-such-cmake").path, io: .disk)
         let error = await #expect(throws: CMakeGeneratorError.self) {
             _ = try await generator.generate(projectURL: fixture.root)
         }

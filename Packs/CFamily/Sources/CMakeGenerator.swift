@@ -9,7 +9,9 @@
     to configure the project in its build directory (made if missing),
     with the project's cmake build environment, and copies the generated
     compile_commands.json to .aember/. A cache left by the project at
-    another path is cleared and the configuration run again.
+    another path is cleared and the configuration run again. cmake runs
+    on the project's host and the files are reached through its file
+    system (ProjectIO).
 */
 
 import Foundation
@@ -48,17 +50,20 @@ enum CMakeGeneratorError: Error, LocalizedError {
 /// @brief Generates compilation database using CMake.
 struct CMakeGenerator {
 
-    private let fileManager = FileManager.default
-
     /// Path to the cmake executable, or nil to search for it
     private let executablePath: String?
+
+    /// The project's files and where cmake runs
+    private let io: ProjectIO
 
     /// @brief Create a generator.
     /// @param executablePath Path to the cmake executable, or nil to
     /// locate it at run time
+    /// @param io The project's I/O
     /// @return Nothing
-    init(executablePath: String? = nil) {
+    init(executablePath: String? = nil, io: ProjectIO) {
         self.executablePath = executablePath
+        self.io = io
     }
 
     /// @brief Generate compilation database for a CMake project.
@@ -70,27 +75,16 @@ struct CMakeGenerator {
     /// @param buildDirectory Optional build directory name (default: "build")
     /// @param onOutput Optional callback for cmake output lines
     /// @return URL of the generated compile_commands.json file
-    func generate(
-        projectURL: URL,
-        buildDirectory: String? = nil,
-        onOutput: ((String) -> Void)? = nil
-    ) async throws -> URL {
-        // Determine build directory
+    func generate(projectURL: URL, buildDirectory: String? = nil, onOutput: ((String) -> Void)? = nil) async throws -> URL {
+        let fileSystem = io.fileSystem
         let buildDir = buildDirectory ?? "build"
         let buildDirURL = projectURL.appendingPathComponent(buildDir)
 
         // Create build directory if it doesn't exist
-        if !fileManager.fileExists(atPath: buildDirURL.path) {
+        if await !fileSystem.exists(buildDirURL) {
             do {
-                try fileManager.createDirectory(
-                    at: buildDirURL,
-                    withIntermediateDirectories: true
-                )
-
-                onOutput?(String(
-                    format: PackStrings.text("Created build directory: %@").localized,
-                    buildDir
-                ))
+                try await fileSystem.createDirectory(at: buildDirURL, intermediates: true)
+                onOutput?(String(format: PackStrings.text("Created build directory: %@").localized, buildDir))
             } catch {
                 throw CMakeGeneratorError.buildDirectoryCreationFailed(buildDirURL)
             }
@@ -98,57 +92,33 @@ struct CMakeGenerator {
 
         // Run cmake configuration
         do {
-            try await runCMake(
-                projectURL: projectURL,
-                buildDirURL: buildDirURL,
-                onOutput: onOutput
-            )
+            try await runCMake(projectURL: projectURL, buildDirURL: buildDirURL, onOutput: onOutput)
         } catch CMakeGeneratorError.cmakeConfigurationFailed(let output) {
             // Check if error is due to stale cache from different source directory
             // l10n-exempt-begin: CMake's English output
-            if output.contains("CMakeCache.txt directory") &&
-               output.contains("is different than the directory") {
+            if output.contains("CMakeCache.txt directory") && output.contains("is different than the directory") {
                 // l10n-exempt-end
-                onOutput?(
-                    PackStrings.text("Detected stale CMake cache, cleaning build directory…").localized
-                )
-
-                // Clean CMake cache files
-                try cleanCMakeCache(in: buildDirURL)
-
-                // Retry cmake configuration
-                try await runCMake(
-                    projectURL: projectURL,
-                    buildDirURL: buildDirURL,
-                    onOutput: onOutput
-                )
+                onOutput?(PackStrings.text("Detected stale CMake cache, cleaning build directory…").localized)
+                try await cleanCMakeCache(in: buildDirURL)
+                try await runCMake(projectURL: projectURL, buildDirURL: buildDirURL, onOutput: onOutput)
             } else {
-                // Re-throw if it's a different error
                 throw CMakeGeneratorError.cmakeConfigurationFailed(output)
             }
         }
 
-        // Locate generated compile_commands.json
+        // Copy the generated compile_commands.json to .aember
         let generatedURL = buildDirURL.appendingPathComponent("compile_commands.json")
-
-        guard fileManager.fileExists(atPath: generatedURL.path) else {
-            throw CMakeGeneratorError.compilationDatabaseNotFound(generatedURL)
-        }
-
-        // Copy to .aember directory
-        let data: Data
+        let data: Data?
         do {
-            data = try Data(contentsOf: generatedURL)
+            data = try await fileSystem.readIfExists(generatedURL)
         } catch {
             throw CompilationDatabaseError.writeError(error)
         }
-        let destinationURL = try CompilationDatabaseFile.write(
-            data,
-            projectURL: projectURL
-        )
-        onOutput?(
-            PackStrings.text("Copied compilation database to .aember directory").localized
-        )
+        guard let data else {
+            throw CMakeGeneratorError.compilationDatabaseNotFound(generatedURL)
+        }
+        let destinationURL = try await CompilationDatabaseFile.write(data, projectURL: projectURL, fileSystem: fileSystem)
+        onOutput?(PackStrings.text("Copied compilation database to .aember directory").localized)
         return destinationURL
     }
 
@@ -161,119 +131,117 @@ struct CMakeGenerator {
     /// moved to a different location or the cache is stale.
     /// @param buildDirURL The build directory URL
     /// @return Nothing
-    private func cleanCMakeCache(in buildDirURL: URL) throws {
-        // Remove CMakeCache.txt
-        let cacheFile = buildDirURL.appendingPathComponent("CMakeCache.txt")
-        if fileManager.fileExists(atPath: cacheFile.path) {
-            try fileManager.removeItem(at: cacheFile)
-        }
-
-        // Remove CMakeFiles directory
-        let cmakeFilesDir = buildDirURL.appendingPathComponent("CMakeFiles")
-        if fileManager.fileExists(atPath: cmakeFilesDir.path) {
-            try fileManager.removeItem(at: cmakeFilesDir)
+    private func cleanCMakeCache(in buildDirURL: URL) async throws {
+        let items = [buildDirURL.appendingPathComponent("CMakeCache.txt"), buildDirURL.appendingPathComponent("CMakeFiles")]
+        let infos = await io.fileSystem.infos(at: items)
+        for item in items where infos[item] != nil {
+            try await io.fileSystem.delete(item)
         }
     }
 
     /// @brief Run cmake configuration command.
+    /// @detail
+    /// cmake runs on the project's host, with the project's cmake
+    /// environment; its output and error output are passed on a line at
+    /// a time as they arrive.
     /// @param projectURL The project root directory
     /// @param buildDirURL The build directory URL
     /// @param onOutput Optional callback for cmake output
-    private func runCMake(
-        projectURL: URL,
-        buildDirURL: URL,
-        onOutput: ((String) -> Void)?
-    ) async throws {
-        // Find cmake executable
-        guard let cmakePath = executablePath
-            ?? ExecutableFinder.findExecutable(named: "cmake") else {
+    /// @return Nothing
+    private func runCMake(projectURL: URL, buildDirURL: URL, onOutput: ((String) -> Void)?) async throws {
+        guard let cmake = await executableURL() else {
             throw CompilationDatabaseError.toolNotFound("cmake")
         }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: cmakePath)
-        process.arguments = [
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            projectURL.path
-        ]
-        process.currentDirectoryURL = buildDirURL
-
-        // Load environment from .aember/cmake-env if it exists
-        process.environment = BuildEnvironmentLoader.loadEnvironment(
-            projectURL: projectURL,
-            identifier: "cmake"
-        )
-
-        // Set up output pipes
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        // Read output in background, streaming lines as they arrive.
-        // Each handler leaves the group at EOF so all output is
-        // collected before the exit status is checked.
+        let environment = await BuildEnvironmentLoader.loadEnvironment(projectURL: projectURL, identifier: "cmake", io: io)
+        let launch = ProcessLaunch(executable: cmake, arguments: ["-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", projectURL.path], directory: buildDirURL, environment: environment)
         let outputLines = PipeLines()
         let errorLines = PipeLines()
-        let eofGroup = DispatchGroup()
-
-        func installHandler(on fileHandle: FileHandle, lines: PipeLines) {
-            eofGroup.enter()
-            fileHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    if let last = lines.finish() {
-                        last.forEach { onOutput?($0) }
-                        eofGroup.leave()
-                    }
-                    return
-                }
-
-                lines.receive(data).forEach { onOutput?($0) }
-            }
-        }
-
-        installHandler(
-            on: outputPipe.fileHandleForReading,
-            lines: outputLines
-        )
-        installHandler(
-            on: errorPipe.fileHandleForReading,
-            lines: errorLines
-        )
-
-        // Run process
+        let status: Int32
         do {
-            try process.run()
-            await process.exited()
-
-            // Wait until both pipes reach EOF so no trailing output is
-            // lost
-            await withCheckedContinuation { continuation in
-                eofGroup.notify(queue: .global()) {
-                    continuation.resume()
+            status = try await StreamedProcess.run(launch, on: io.processHost) { event in
+                switch event {
+                case .output(let data):
+                    outputLines.receive(data).forEach { onOutput?($0) }
+                case .errorOutput(let data):
+                    errorLines.receive(data).forEach { onOutput?($0) }
+                case .exited:
+                    outputLines.finish()?.forEach { onOutput?($0) }
+                    errorLines.finish()?.forEach { onOutput?($0) }
                 }
             }
-
-            // Check exit status
-            if process.terminationStatus != 0 {
-                let allOutput = (outputLines.lines + errorLines.lines)
-                    .joined(separator: "\n")
-                throw CMakeGeneratorError.cmakeConfigurationFailed(allOutput)
-            }
-        } catch let error as CMakeGeneratorError {
-            throw error
         } catch {
             throw CMakeGeneratorError.cmakeConfigurationFailed(error.localizedDescription)
+        }
+        if status != 0 {
+            let allOutput = (outputLines.lines + errorLines.lines).joined(separator: "\n")
+            throw CMakeGeneratorError.cmakeConfigurationFailed(allOutput)
+        }
+    }
+
+    /// @brief cmake: the one given, else the one on the host's PATH.
+    /// @return Its URL, or nil when it isn't installed
+    private func executableURL() async -> URL? {
+        if let executablePath {
+            return URL(fileURLWithPath: executablePath)
+        }
+        return await io.processHost.findExecutable(named: "cmake")
+    }
+}
+
+/// @brief Runs a process on a host, handing its events to a closure as
+/// they arrive, and waits for it to exit.
+enum StreamedProcess {
+
+    /// @brief Runs a process to its end.
+    /// @param launch What to start
+    /// @param host Where it runs
+    /// @param events Gets each event, in order, the exit last
+    /// @return Its exit status
+    /// @throws When it can't be started
+    static func run(_ launch: ProcessLaunch, on host: any ProcessHost, events: @escaping @Sendable (ProcessEvent) -> Void) async throws -> Int32 {
+        let exit = ExitWaiter()
+        _ = try await host.spawn(launch) { event in
+            events(event)
+            if case .exited(let status) = event {
+                exit.finish(status)
+            }
+        }
+        return await exit.status()
+    }
+
+    /// @brief Holds a process's exit status until it is waited for
+    private final class ExitWaiter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var exitStatus: Int32?
+        private var waiter: CheckedContinuation<Int32, Never>?
+
+        func finish(_ status: Int32) {
+            lock.lock()
+            exitStatus = status
+            let waiter = self.waiter
+            self.waiter = nil
+            lock.unlock()
+            waiter?.resume(returning: status)
+        }
+
+        func status() async -> Int32 {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if let exitStatus {
+                    lock.unlock()
+                    continuation.resume(returning: exitStatus)
+                    return
+                }
+                waiter = continuation
+                lock.unlock()
+            }
         }
     }
 }
 
 /// @brief Lines read from one of cmake's output pipes
 /// @detail
-/// Filled by the pipe's readability handler, which runs on a background
+/// Filled from the process's events, which arrive on a background
 /// queue, and read once cmake has exited, so access is locked. A read can
 /// end anywhere, even inside a multi-byte character, so bytes are held
 /// back until their line ends.

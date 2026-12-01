@@ -10,7 +10,9 @@
     rules in the database. More robust than parsing `make -n` output
     because it works even when source files don't exist. A recursive
     Makefile's sub-makes print databases of their own, and each one's
-    commands are taken with the directory that make ran in.
+    commands are taken with the directory that make ran in. make runs on
+    the project's host; the prerequisites pattern rules ask about are
+    stat-ed through the project's file system in one call per database.
 */
 
 import Foundation
@@ -24,12 +26,17 @@ struct MakeGenerator {
     private let parser: MakeDatabaseParser
     private let filter = MakeCommandFilter()
 
+    /// The project's files and where make runs
+    private let io: ProjectIO
+
     /// @brief Create a generator.
     /// @param executablePath Path to the make executable, or nil to
     /// locate it at run time
+    /// @param io The project's I/O
     /// @return Nothing
-    init(executablePath: String? = nil) {
-        parser = MakeDatabaseParser(executablePath: executablePath)
+    init(executablePath: String? = nil, io: ProjectIO) {
+        parser = MakeDatabaseParser(executablePath: executablePath, io: io)
+        self.io = io
     }
 
     /// @brief Generate compilation database for a Make project.
@@ -54,7 +61,7 @@ struct MakeGenerator {
 
         var commands: [CompileCommand] = []
         for database in databases {
-            commands += compileCommands(
+            commands += await compileCommands(
                 in: database,
                 projectURL: projectURL,
                 onOutput: onOutput
@@ -72,10 +79,7 @@ struct MakeGenerator {
             )
         )
 
-        let outputURL = try CompilationDatabaseFile.write(
-            commands,
-            projectURL: projectURL
-        )
+        let outputURL = try await CompilationDatabaseFile.write(commands, projectURL: projectURL, fileSystem: io.fileSystem)
         onOutput?(
             PackStrings.text("Generated compilation database").localized
         )
@@ -96,12 +100,12 @@ struct MakeGenerator {
         in database: MakeDatabase,
         projectURL: URL,
         onOutput: ((String) -> Void)?
-    ) -> [CompileCommand] {
+    ) async -> [CompileCommand] {
         let directory = database.directory
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? projectURL
         let variables = database.variables
-        let rules = database.rules + resolveImplicitRules(
+        let rules = await database.rules + resolveImplicitRules(
             database,
             directory: directory
         )
@@ -144,24 +148,20 @@ struct MakeGenerator {
     /// Applies the database's pattern rules to its command-less file
     /// entries. A prerequisite qualifies if it exists in the directory
     /// make ran in or make knows it as a file, which is make's "exists
-    /// or ought to exist" test.
+    /// or ought to exist" test. Every prerequisite a pattern rule could
+    /// ask about is stat-ed in one call first.
     /// @param database One make's database
     /// @param directory The directory that make ran in
     /// @return Rules for the targets a pattern rule applies to
-    private func resolveImplicitRules(
-        _ database: MakeDatabase,
-        directory: URL
-    ) -> [MakeRule] {
-        let resolver = MakeImplicitRuleResolver(
-            patternRules: database.patternRules
-        )
-        let knownFiles = Set(
-            (database.rules + database.targetsWithoutCommands).map(\.target)
-        )
+    private func resolveImplicitRules(_ database: MakeDatabase, directory: URL) async -> [MakeRule] {
+        let resolver = MakeImplicitRuleResolver(patternRules: database.patternRules)
+        let knownFiles = Set((database.rules + database.targetsWithoutCommands).map(\.target))
+        let candidates = Set(database.targetsWithoutCommands.flatMap(resolver.prerequisiteCandidates)).subtracting(knownFiles)
+        let urls = Dictionary(candidates.map { ($0, URL(fileURLWithPath: $0, relativeTo: directory).absoluteURL) }, uniquingKeysWith: { first, _ in first })
+        let infos = await io.fileSystem.infos(at: Array(urls.values))
+        let existing = Set(urls.filter { infos[$0.value] != nil }.keys)
         let fileExists = { (path: String) -> Bool in
-            knownFiles.contains(path) || FileManager.default.fileExists(
-                atPath: URL(fileURLWithPath: path, relativeTo: directory).path
-            )
+            knownFiles.contains(path) || existing.contains(path)
         }
         return database.targetsWithoutCommands.compactMap {
             resolver.resolve($0, fileExists: fileExists)

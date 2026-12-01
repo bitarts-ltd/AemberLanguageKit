@@ -19,28 +19,11 @@ import PackTestSupport
 /// The Fixtures folder beside this file
 private let fixtures = PackageFixtures()
 
-/// @brief Runs tools as processes, for the live test
-private final class ProcessRunner: PackageToolRunner, @unchecked Sendable {
-    func find(_ tool: String) -> URL? {
-        ["/opt/homebrew/bin", "/usr/local/bin", NSString(string: "~/.cargo/bin").expandingTildeInPath, "/usr/bin"].map { URL(fileURLWithPath: $0).appendingPathComponent(tool) }.first { FileManager.default.isExecutableFile(atPath: $0.path) }
-    }
-
-    func run(_ tool: String, arguments: [String], in folder: URL) throws -> PackageToolResult {
-        guard let executable = find(tool) else { throw PackageError.toolMissing(tool) }
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.currentDirectoryURL = folder
-        let output = Pipe()
-        let error = Pipe()
-        process.standardOutput = output
-        process.standardError = error
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let errorData = error.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return PackageToolResult(status: process.terminationStatus, output: data, errorText: String(decoding: errorData, as: UTF8.self))
-    }
+/// @brief Runs tools as processes on this Mac, for the live test
+private func processRunner() -> ProcessPackageToolRunner {
+    var environment = ProcessInfo.processInfo.environment
+    environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
+    return ProcessPackageToolRunner(processHost: DiskProcessHost(environment: environment))
 }
 
 @Suite("Cargo checks", .serialized, .timeLimit(.minutes(2)))
@@ -79,11 +62,11 @@ struct CargoChecksTests {
         #expect(advisories.first?.url?.absoluteString == "https://github.com/time-rs/time/issues/293")
     }
 
-    @Test func cargoCheckRunsTheTools() throws {
+    @Test func cargoCheckRunsTheTools() async throws {
         let runner = FakePackageToolRunner()
         let folder = URL(fileURLWithPath: "/work")
         runner.answer("cargo update --dry-run --verbose", with: Data(), error: try fixtures.text("cargo-update-dry-run.txt"))
-        var result = CargoBackend.check(graph: Self.cargoGraph, runner: runner, folder: folder)
+        var result = await CargoBackend.check(graph: Self.cargoGraph, runner: runner, folder: folder)
         #expect(result.updates.count == 2)
         #expect(result.advisories.isEmpty)
         // Without cargo-audit, it says how to get it
@@ -92,13 +75,13 @@ struct CargoChecksTests {
 
         runner.installed.insert("cargo-audit")
         runner.answer("cargo audit --json", with: try fixtures.data("cargo-audit.json"), status: 1)
-        result = CargoBackend.check(graph: Self.cargoGraph, runner: runner, folder: folder)
+        result = await CargoBackend.check(graph: Self.cargoGraph, runner: runner, folder: folder)
         #expect(result.problems.isEmpty)
         #expect(result.advisories.map(\.identifier) == ["RUSTSEC-2020-0071"])
 
         // A failed dry run is a problem, not an error
         runner.answer("cargo update --dry-run --verbose", with: Data(), status: 101, error: "error: failed to get `rand` as a dependency\n")
-        result = CargoBackend.check(graph: Self.cargoGraph, runner: runner, folder: folder)
+        result = await CargoBackend.check(graph: Self.cargoGraph, runner: runner, folder: folder)
         #expect(result.updates.isEmpty)
         #expect(result.problems.first == "error: failed to get `rand` as a dependency")
     }
@@ -108,19 +91,19 @@ struct CargoChecksTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AEMBER_LIVE_PACKAGE_CHECKS"] != nil))
     func liveCheckReachesCratesIO() async throws {
-        let runner = ProcessRunner()
+        let runner = processRunner()
         let http = PackageHTTP()
         let temp = try PackageTempFolder()
         defer { temp.remove() }
 
-        if runner.find("cargo") != nil {
+        if await runner.find("cargo") != nil {
             let manifest = try temp.write("rust/Cargo.toml", "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nrand = \"0.7\"\nanyhow = \"=1.0.80\"\n")
             try temp.write("rust/src/main.rs", "fn main() {}\n")
             let folder = manifest.deletingLastPathComponent()
-            _ = try runner.run("cargo", arguments: ["generate-lockfile"], in: folder)
-            _ = try runner.run("cargo", arguments: ["update", "-p", "rand", "--precise", "0.7.0"], in: folder)
-            let backend = CargoBackend(manifestURL: manifest, runner: runner)
-            let result = await backend.check(graph: try backend.readGraph(), http: http)
+            _ = try await runner.run("cargo", arguments: ["generate-lockfile"], in: folder)
+            _ = try await runner.run("cargo", arguments: ["update", "-p", "rand", "--precise", "0.7.0"], in: folder)
+            let backend = CargoBackend(manifestURL: manifest, io: .disk, runner: runner)
+            let result = await backend.check(graph: try await backend.readGraph(), http: http)
             let names = result.updates.map(\.packageID)
             #expect(names.contains("anyhow 1.0.80"))
             #expect(result.updates.first { $0.packageID == "rand 0.7.0" }?.compatible == "0.7.3")

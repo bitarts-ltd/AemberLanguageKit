@@ -9,10 +9,10 @@
 import Foundation
 import Testing
 import AemberLanguageKit
+import PackTestSupport
 @testable import TypeScriptPack
 
 /// @brief A context with nothing in it
-private struct NoContext: BuildSystemContext {}
 
 @Suite struct TypeScriptPackTests {
 
@@ -30,14 +30,31 @@ private struct NoContext: BuildSystemContext {}
         }
     }
 
-    @Test func prefersNativeTSC() throws {
+    @Test func prefersNativeTSC() async throws {
         let servers = pack.languageServers
         #expect(servers.map(\.name) == ["tsc", "typescript-language-server"])
         #expect(servers[0].priority < servers[1].priority)
         #expect(servers[0].arguments == ["--lsp", "--stdio"])
-        #expect(servers[0].accepts != nil)
+        #expect(servers[0].searchDirectories == ToolLocations.npmGlobalDirectories)
+        let accepts = try #require(servers[0].accepts)
         // A path that doesn't run isn't accepted
-        #expect(!TypeScriptPack.isNativeLanguageServer(URL(fileURLWithPath: "/nonexistent/tsc")))
+        #expect(!(await accepts(URL(fileURLWithPath: "/nonexistent/tsc"), .disk)))
+    }
+
+    @Test func asksTheHostsTscForItsVersion() async throws {
+        let fixture = try BuildSystemFixture()
+        let native = try fixture.writeScript("new/tsc", "echo 'Version 7.0.2'")
+        let old = try fixture.writeScript("old/tsc", "echo 'Version 5.6.3'")
+        let failing = try fixture.writeScript("bad/tsc", "echo 'Version 7.0.2'; exit 1")
+        let host = DiskProcessHost()
+        #expect(await TypeScriptPack.isNativeLanguageServer(native, on: host))
+        #expect(!(await TypeScriptPack.isNativeLanguageServer(old, on: host)))
+        #expect(!(await TypeScriptPack.isNativeLanguageServer(failing, on: host)))
+        // It runs on the host given, with its folder first on PATH
+        let launch = try #require(host.launches.first)
+        #expect(launch.executable == native)
+        #expect(launch.arguments == ["--version"])
+        #expect(launch.pathPrefix == [native.deletingLastPathComponent().path])
     }
 
     @Test(arguments: [
@@ -52,10 +69,10 @@ private struct NoContext: BuildSystemContext {}
         #expect(TypeScriptPack.typeScriptMajorVersion(from: output) == major)
     }
 
-    @Test func buildsWithTscAndTestsWithNpm() throws {
+    @Test func buildsWithTscAndTestsWithNpm() async throws {
         let root = URL(fileURLWithPath: "/work")
         let system = TypeScriptBuildSystem()
-        #expect(try system.command(for: .build, in: root, config: nil, filter: nil, outputDirectory: root, context: NoContext()).steps.map { [$0.executable] + $0.arguments } == [["npx", "tsc", "--noEmit", "--pretty", "false"]])
-        #expect(try system.command(for: .test, in: root, config: nil, filter: "x", outputDirectory: root, context: NoContext()).steps.map { [$0.executable] + $0.arguments } == [["npm", "test", "--", "x"]])
+        #expect(try await system.command(for: .build, in: root, config: nil, filter: nil, outputDirectory: root, context: DiskBuildContext()).steps.map { [$0.executable] + $0.arguments } == [["npx", "tsc", "--noEmit", "--pretty", "false"]])
+        #expect(try await system.command(for: .test, in: root, config: nil, filter: "x", outputDirectory: root, context: DiskBuildContext()).steps.map { [$0.executable] + $0.arguments } == [["npm", "test", "--", "x"]])
     }
 }

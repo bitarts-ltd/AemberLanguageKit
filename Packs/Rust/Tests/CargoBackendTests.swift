@@ -79,7 +79,7 @@ struct CargoBackendTests {
         #expect(metadata.dependencies.isEmpty)
         #expect(metadata.members.map(\.path) == ["service"])
         #expect(metadata.members.first?.dependencies.count == 8)
-        let graph = CargoBackend.graph(metadata: metadata, lock: try Self.lock(), cargoHome: URL(fileURLWithPath: "/nonexistent"))
+        let graph = CargoBackend.graph(metadata: metadata, lock: try Self.lock(), checkouts: CargoBackend.CargoCheckouts())
         #expect(graph.rootName == "work")
         #expect(graph.isWorkspaceOnly)
         let member = try #require(graph.member("service"))
@@ -99,8 +99,8 @@ struct CargoBackendTests {
             fixtures.data("cargo-metadata-service.json"),
             manifest: URL(fileURLWithPath: "/work/Cargo.toml")
         )
-        let graph = CargoBackend.graph(metadata: metadata, lock: try Self.lock(), cargoHome: URL(fileURLWithPath: "/nonexistent"))
-        let backend = CargoBackend(manifestURL: URL(fileURLWithPath: "/work/Cargo.toml"), runner: FakePackageToolRunner())
+        let graph = CargoBackend.graph(metadata: metadata, lock: try Self.lock(), checkouts: CargoBackend.CargoCheckouts())
+        let backend = CargoBackend(manifestURL: URL(fileURLWithPath: "/work/Cargo.toml"), io: .disk, runner: FakePackageToolRunner())
         let member = try #require(graph.member("service"))
         func run(_ change: PackageChange, member: PackageMember? = nil) throws -> [[String]] {
             try backend.command(for: change, graph: graph, manifest: "", member: member).steps.map { [$0.executable] + $0.arguments }
@@ -134,7 +134,7 @@ struct CargoBackendTests {
         let b = try #require(metadata.members.last)
         #expect(b.dependencies.map(\.name) == ["serde", "a"])
         #expect(b.dependencies[1].rule == .path("../a"))
-        let graph = CargoBackend.graph(metadata: metadata, lock: nil, cargoHome: URL(fileURLWithPath: "/nonexistent"))
+        let graph = CargoBackend.graph(metadata: metadata, lock: nil, checkouts: CargoBackend.CargoCheckouts())
         #expect(!graph.isResolved)
         #expect(graph.members.map(\.name) == ["a", "b"])
     }
@@ -155,13 +155,17 @@ struct CargoBackendTests {
         #expect(real[0].dependencies == ["leafy", "midy"])
     }
 
-    @Test func graphResolvesVersionsAndSources() throws {
+    @Test func graphResolvesVersionsAndSources() async throws {
         let home = try PackageTempFolder()
         defer { home.remove() }
         try home.write("registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.217/Cargo.toml", "")
         try home.write("git/checkouts/regex-0123456789abcdef/1a069b9/Cargo.toml", "")
 
-        let graph = CargoBackend.graph(metadata: try Self.metadata(), lock: try Self.lock(), cargoHome: home.url)
+        let fileSystem = DiskProjectFileSystem()
+        let checkouts = await CargoBackend.checkouts(cargoHome: home.url, fileSystem: fileSystem)
+        // Two listings: the top folders, then the folders in them
+        #expect(fileSystem.calls("contentsOfDirectories") == 2)
+        let graph = CargoBackend.graph(metadata: try Self.metadata(), lock: try Self.lock(), checkouts: checkouts)
         #expect(graph.rootName == "service")
         #expect(graph.package("service 0.3.0") == nil)
         #expect(graph.dependencies.map(\.resolvedID) == [
@@ -187,7 +191,7 @@ struct CargoBackendTests {
     }
 
     @Test func graphWithoutALockfile() throws {
-        let graph = CargoBackend.graph(metadata: try Self.metadata(), lock: nil, cargoHome: URL(fileURLWithPath: "/nonexistent"))
+        let graph = CargoBackend.graph(metadata: try Self.metadata(), lock: nil, checkouts: CargoBackend.CargoCheckouts())
         #expect(!graph.isResolved)
         #expect(graph.packages.isEmpty)
         #expect(graph.dependencies.count == 8)
@@ -200,7 +204,13 @@ struct CargoBackendTests {
         #expect(CargoBackend.gitSource("git+https://github.com/a/b").revision == nil)
     }
 
-    @Test func readGraphRunsMetadataOffline() throws {
+    @Test func cargoHomeIsTheHosts() async {
+        #expect(await CargoBackend.cargoHome(on: DiskProcessHost(environment: ["HOME": "/home/me"]))?.path == "/home/me/.cargo")
+        #expect(await CargoBackend.cargoHome(on: DiskProcessHost(environment: ["HOME": "/home/me", "CARGO_HOME": "/opt/cargo"]))?.path == "/opt/cargo")
+        #expect(await CargoBackend.cargoHome(on: DiskProcessHost(environment: [:])) == nil)
+    }
+
+    @Test func readGraphRunsMetadataOffline() async throws {
         let temp = try PackageTempFolder()
         defer { temp.remove() }
         let manifest = try temp.write("Cargo.toml", "[package]\nname = \"appy\"\n")
@@ -208,12 +218,15 @@ struct CargoBackendTests {
             .replacingOccurrences(of: "/work/appy", with: temp.url.path)
         let runner = FakePackageToolRunner()
         runner.answer("cargo metadata --format-version 1 --no-deps --offline", with: Data(json.utf8))
-        let backend = CargoBackend(manifestURL: manifest, runner: runner)
-        let unlocked = try backend.readGraph()
+        let home = try PackageTempFolder()
+        defer { home.remove() }
+        let io = ProjectIO(fileSystem: DiskProjectFileSystem(), processHost: DiskProcessHost(environment: ["HOME": home.url.path]))
+        let backend = CargoBackend(manifestURL: manifest, io: io, runner: runner)
+        let unlocked = try await backend.readGraph()
         #expect(unlocked.rootName == "appy")
         #expect(!unlocked.isResolved)
         try temp.write("Cargo.lock", try fixtures.text("cargo-lock-appy.lock"))
-        let locked = try backend.readGraph()
+        let locked = try await backend.readGraph()
         #expect(locked.isResolved)
         #expect(locked.dependencies.map(\.resolvedID) == ["midy 0.1.0", "leafy 0.1.0"])
         #expect(locked.children(of: "midy 0.1.0").map(\.id) == ["leafy 0.1.0"])

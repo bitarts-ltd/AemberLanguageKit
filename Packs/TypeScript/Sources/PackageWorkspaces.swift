@@ -13,7 +13,9 @@
     a member is a folder matching one that holds a package.json. Folders
     are matched by path component: "*" and other wildcards within one
     name (fnmatch), "**" any number of folders. node_modules, hidden
-    folders and the root itself are never members.
+    folders and the root itself are never members. Folders are listed
+    through the project's file system a level at a time, each level in
+    one call, and the members' package.json files are read in one.
 */
 
 import Foundation
@@ -39,14 +41,27 @@ enum PackageWorkspaces {
         (LockfileText.parse(text)["packages"] as? [Any] ?? []).compactMap { $0 as? String }
     }
 
+    /// @brief A member's name and its package.json, read
+    typealias Member = (name: String, hasName: Bool, manifest: [String: Any], url: URL)
+
     /// @brief The member folders patterns match.
+    /// @detail
+    /// The patterns are matched a folder level at a time, every folder
+    /// a level needs listed in one call, and the members' manifests are
+    /// stat-ed in one more.
     /// @param patterns The patterns; "!" ones exclude
     /// @param root The workspace root
     /// @param manifest The file a member must hold ("package.json")
+    /// @param fileSystem The project's files
     /// @return The members' paths relative to root, sorted
-    static func folders(matching patterns: [String], in root: URL, manifest: String = "package.json") -> [String] {
-        var included = Set<String>()
-        var excluded = Set<String>()
+    static func folders(matching patterns: [String], in root: URL, manifest: String = "package.json", fileSystem: any ProjectFileSystem) async -> [String] {
+        // What is left of a pattern to match below a folder
+        struct Step: Hashable {
+            var rest: [String]
+            var path: String
+            var isNegated: Bool
+        }
+        var level = Set<Step>()
         for raw in patterns {
             let isNegated = raw.hasPrefix("!")
             var pattern = isNegated ? String(raw.dropFirst()) : raw
@@ -58,71 +73,100 @@ enum PackageWorkspaces {
             }
             let components = pattern.split(separator: "/").map(String.init)
             guard !components.isEmpty, !components.contains("..") else { continue }
-            let matches = expand(components, under: root, path: "")
-            if isNegated {
-                excluded.formUnion(matches)
-            } else {
-                included.formUnion(matches)
-            }
+            level.insert(Step(rest: components, path: "", isNegated: isNegated))
         }
-        let fileManager = FileManager.default
-        return included.subtracting(excluded)
-            .filter { !$0.isEmpty && fileManager.fileExists(atPath: root.appendingPathComponent($0).appendingPathComponent(manifest).path) }
-            .sorted()
-    }
-
-    /// @brief The folders matching a pattern's remaining components.
-    /// @param components The components left
-    /// @param root The workspace root
-    /// @param path The folder matched so far, relative to root
-    /// @return The matching folders' paths
-    private static func expand(_ components: [String], under root: URL, path: String) -> Set<String> {
-        guard let first = components.first else { return [path] }
-        let rest = Array(components.dropFirst())
-        func join(_ name: String) -> String {
+        var included = Set<String>()
+        var excluded = Set<String>()
+        var seen = Set<Step>()
+        func join(_ path: String, _ name: String) -> String {
             path.isEmpty ? name : path + "/" + name
         }
-        if first == "**" {
-            var result = expand(rest, under: root, path: path)
-            for name in subfolders(of: root.appendingPathComponent(path)) {
-                result.formUnion(expand(components, under: root, path: join(name)))
+        while !level.isEmpty {
+            let paths = Array(Set(level.filter { !$0.rest.isEmpty }.map(\.path)))
+            let listings = paths.isEmpty ? [:] : await fileSystem.contentsOfDirectories(at: paths.map { root.appendingPathComponent($0) })
+            var next = Set<Step>()
+            var queue = Array(level)
+            while let step = queue.popLast() {
+                guard seen.insert(step).inserted else { continue }
+                guard let first = step.rest.first else {
+                    if step.isNegated {
+                        excluded.insert(step.path)
+                    } else {
+                        included.insert(step.path)
+                    }
+                    continue
+                }
+                let rest = Array(step.rest.dropFirst())
+                let entries = (listings[root.appendingPathComponent(step.path)] ?? []).filter(\.info.isDirectory)
+                if first == "**" {
+                    queue.append(Step(rest: rest, path: step.path, isNegated: step.isNegated))
+                    for name in memberFolders(entries) {
+                        next.insert(Step(rest: step.rest, path: join(step.path, name), isNegated: step.isNegated))
+                    }
+                } else if !first.contains(where: { "*?[".contains($0) }) {
+                    if entries.contains(where: { $0.name == first }) {
+                        next.insert(Step(rest: rest, path: join(step.path, first), isNegated: step.isNegated))
+                    }
+                } else {
+                    for name in memberFolders(entries) where fnmatch(first, name, 0) == 0 {
+                        next.insert(Step(rest: rest, path: join(step.path, name), isNegated: step.isNegated))
+                    }
+                }
             }
-            return result
+            level = next
         }
-        guard first.contains(where: { "*?[".contains($0) }) else {
-            var isFolder: ObjCBool = false
-            let url = root.appendingPathComponent(join(first))
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue else { return [] }
-            return expand(rest, under: root, path: join(first))
-        }
-        var result = Set<String>()
-        for name in subfolders(of: root.appendingPathComponent(path)) where fnmatch(first, name, 0) == 0 {
-            result.formUnion(expand(rest, under: root, path: join(name)))
-        }
-        return result
+        let candidates = included.subtracting(excluded).filter { !$0.isEmpty }
+        guard !candidates.isEmpty else { return [] }
+        let manifests = candidates.map { root.appendingPathComponent($0).appendingPathComponent(manifest) }
+        let infos = await fileSystem.infos(at: manifests)
+        return zip(candidates, manifests).filter { infos[$0.1] != nil }.map(\.0).sorted()
     }
 
-    /// @brief A folder's subfolders that can hold members.
-    /// @param folder The folder
-    /// @return Their names, without node_modules and hidden folders
-    private static func subfolders(of folder: URL) -> [String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        return names.filter { name in
-            guard !name.hasPrefix("."), name != "node_modules" else { return false }
-            var isFolder: ObjCBool = false
-            return FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path, isDirectory: &isFolder) && isFolder.boolValue
-        }.sorted()
+    /// @brief The folders of a listing that can hold members.
+    /// @param entries A folder's subfolders
+    /// @return Their names, without node_modules and hidden folders,
+    /// sorted
+    private static func memberFolders(_ entries: [ProjectDirectoryEntry]) -> [String] {
+        entries.map(\.name).filter { !$0.hasPrefix(".") && $0 != "node_modules" }.sorted()
     }
 
-    /// @brief A member's name and its package.json, read.
-    /// @param path The member's folder, relative to root
+    /// @brief The members patterns match, their package.json files read
+    /// in one call.
+    /// @param patterns The patterns; "!" ones exclude
     /// @param root The workspace root
+    /// @param fileSystem The project's files
+    /// @return Each member's path relative to root and what was read,
+    /// by path; members whose package.json doesn't read are left out
+    static func members(matching patterns: [String], in root: URL, fileSystem: any ProjectFileSystem) async -> [(path: String, read: Member)] {
+        let paths = await folders(matching: patterns, in: root, fileSystem: fileSystem)
+        guard !paths.isEmpty else { return [] }
+        let urls = paths.map { root.appendingPathComponent($0).appendingPathComponent("package.json") }
+        let files = await fileSystem.read(urls)
+        return zip(paths, urls).compactMap { path, url in
+            guard let data = try? files[url]?.get(), let read = member(path, url: url, data: data) else { return nil }
+            return (path, read)
+        }
+    }
+
+    /// @brief A member's name and its package.json, parsed.
+    /// @param path The member's folder, relative to root
+    /// @param url Its package.json
+    /// @param data package.json's bytes
     /// @return Its name (the folder's when package.json names none),
     /// whether package.json names it, and the object; nil if unreadable
-    static func readMember(_ path: String, in root: URL) -> (name: String, hasName: Bool, manifest: [String: Any], url: URL)? {
-        let url = root.appendingPathComponent(path).appendingPathComponent("package.json")
-        guard let object = try? PackageJSON.object(at: url) else { return nil }
+    static func member(_ path: String, url: URL, data: Data) -> Member? {
+        guard let object = try? PackageJSON.object(data, name: url.lastPathComponent) else { return nil }
         let name = object["name"] as? String
         return (name ?? URL(fileURLWithPath: path).lastPathComponent, name != nil, object, url)
+    }
+
+    /// @brief Which of some files and folders are there, stat-ed in one
+    /// call.
+    /// @param urls The paths
+    /// @param fileSystem The project's files
+    /// @return Those that exist
+    static func existing(_ urls: [URL], fileSystem: any ProjectFileSystem) async -> Set<URL> {
+        guard !urls.isEmpty else { return [] }
+        return Set(await fileSystem.infos(at: urls).keys)
     }
 }

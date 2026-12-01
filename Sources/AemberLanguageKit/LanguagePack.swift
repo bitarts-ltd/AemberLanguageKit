@@ -20,6 +20,12 @@
     later turn a pack, or one contribution, off for itself without
     any change to packs; settings are already kept per scope
     (LanguagePackContext.settings(for:)), .project included.
+
+    The context is the app's, not a project's: each project may be on
+    a different machine, so what concerns a project comes with the
+    call that concerns it, as the project's ProjectIO (its files and
+    the host its processes run on). A program is found on the
+    project's host (ProcessHost.findExecutable), not on this Mac.
 */
 
 import Foundation
@@ -148,14 +154,6 @@ public protocol LanguagePackContext: AnyObject, Sendable {
     /// @param scope The scope; .global for app-wide settings
     /// @return The settings
     func settings(for scope: LanguagePackScope) -> any LanguagePackSettings
-
-    /// @brief Finds a command where Aember finds builds' and servers'
-    /// commands: the usual folders, the given ones, then the login
-    /// shell's PATH (an app opened from the Finder has a bare PATH).
-    /// @param name The command
-    /// @param directories More folders to look in, after the usual ones
-    /// @return Its path, or nil
-    func findExecutable(named name: String, also directories: [String]) -> URL?
 }
 
 /// @brief A language pack.

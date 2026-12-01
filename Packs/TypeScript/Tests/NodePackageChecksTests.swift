@@ -20,31 +20,11 @@ import PackTestSupport
 /// The Fixtures folder beside this file
 private let fixtures = PackageFixtures()
 
-/// @brief Runs tools as processes, for the live test
-private final class ProcessRunner: PackageToolRunner, @unchecked Sendable {
-    func find(_ tool: String) -> URL? {
-        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map { URL(fileURLWithPath: $0).appendingPathComponent(tool) }.first { FileManager.default.isExecutableFile(atPath: $0.path) }
-    }
-
-    func run(_ tool: String, arguments: [String], in folder: URL) throws -> PackageToolResult {
-        guard let executable = find(tool) else { throw PackageError.toolMissing(tool) }
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.currentDirectoryURL = folder
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = executable.deletingLastPathComponent().path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
-        process.environment = environment
-        let output = Pipe()
-        let error = Pipe()
-        process.standardOutput = output
-        process.standardError = error
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let errorData = error.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return PackageToolResult(status: process.terminationStatus, output: data, errorText: String(decoding: errorData, as: UTF8.self))
-    }
+/// @brief Runs tools as processes on this Mac, for the live test
+private func processRunner() -> ProcessPackageToolRunner {
+    var environment = ProcessInfo.processInfo.environment
+    environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
+    return ProcessPackageToolRunner(processHost: DiskProcessHost(environment: environment))
 }
 
 @Suite("Node package checks", .serialized, .timeLimit(.minutes(2)))
@@ -52,16 +32,17 @@ struct NodePackageChecksTests {
 
     // MARK: - npm
 
-    static func npmGraph() throws -> PackageGraph {
-        NPMBackend.graph(
+    static func npmGraph() async throws -> PackageGraph {
+        await NPMBackend.graph(
             manifest: try fixtures.object("npm-package.json"),
             lock: try fixtures.object("npm-package-lock-v3.json"),
-            folder: URL(fileURLWithPath: "/work")
+            folder: URL(fileURLWithPath: "/work"),
+            fileSystem: DiskProjectFileSystem()
         )
     }
 
-    @Test func npmAuditReport() throws {
-        let graph = try Self.npmGraph()
+    @Test func npmAuditReport() async throws {
+        let graph = try await Self.npmGraph()
         let advisories = NPMBackend.parseAudit(try fixtures.object("npm-audit.json"), graph: graph)
         // One advisory, on both copies of brace-expansion; the package
         // vulnerable only through it has none of its own
@@ -74,8 +55,8 @@ struct NodePackageChecksTests {
         #expect(advisories.first?.version == "1.1.12")
     }
 
-    @Test func npmCheckedPackagesSkipFolders() throws {
-        let names = NPMBackend.checkedPackages(in: try Self.npmGraph()).map(\.name)
+    @Test func npmCheckedPackagesSkipFolders() async throws {
+        let names = NPMBackend.checkedPackages(in: try await Self.npmGraph()).map(\.name)
         #expect(names.contains("react"))
         #expect(!names.contains("local-kit"))
     }
@@ -94,6 +75,22 @@ struct NodePackageChecksTests {
         #expect(configuration.registry(for: "react").absoluteString == "https://npm.example.com")
     }
 
+    @Test func npmrcFilesAreTheHostUsersAndTheProjects() async throws {
+        let home = try PackageTempFolder()
+        defer { home.remove() }
+        let project = try PackageTempFolder()
+        defer { project.remove() }
+        try home.write(".npmrc", "registry=https://home.example.com/\n@corp:registry=https://corp.example.com/\n")
+        try project.write(".npmrc", "registry=https://project.example.com/\n")
+        let fileSystem = DiskProjectFileSystem()
+        let io = ProjectIO(fileSystem: fileSystem, processHost: DiskProcessHost(environment: ["HOME": home.url.path]))
+        let configuration = await NPMRegistryConfiguration.load(for: project.url, io: io)
+        #expect(configuration.registry.absoluteString == "https://project.example.com")
+        #expect(configuration.registry(for: "@corp/ui").absoluteString == "https://corp.example.com")
+        // Both files in one read
+        #expect(fileSystem.calls("reads") == 1)
+    }
+
     @Test func npmCheckAsksTheRegistry() async throws {
         let service = StubHTTPService()
         service.on("/react") { _ in .json(200, ["dist-tags": ["latest": "19.3.0"], "versions": ["19.2.4": [:], "19.3.0": [:], "20.0.0-rc.1": [:]]]) }
@@ -105,7 +102,7 @@ struct NodePackageChecksTests {
         var registries = NPMRegistryConfiguration()
         registries.registry = URL(string: "https://npm.test")!
         let result = await NPMBackend.check(
-            graph: try Self.npmGraph(),
+            graph: try await Self.npmGraph(),
             registries: registries,
             http: PackageHTTP(session: service.session),
             runner: runner,
@@ -123,7 +120,7 @@ struct NodePackageChecksTests {
 
         // An audit npm refuses is a problem
         runner.answer("npm audit --json", with: Data("{\"error\": {\"code\": \"ENOLOCK\", \"summary\": \"This command requires an existing lockfile.\"}}".utf8), status: 1)
-        let audit = NPMBackend.audit(graph: try Self.npmGraph(), runner: runner, folder: URL(fileURLWithPath: "/work"))
+        let audit = await NPMBackend.audit(graph: try await Self.npmGraph(), runner: runner, folder: URL(fileURLWithPath: "/work"))
         #expect(audit.advisories.isEmpty)
         #expect(audit.problem == "This command requires an existing lockfile.")
     }
@@ -133,17 +130,17 @@ struct NodePackageChecksTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AEMBER_LIVE_PACKAGE_CHECKS"] != nil))
     func liveCheckReachesTheRegistry() async throws {
-        let runner = ProcessRunner()
+        let runner = processRunner()
         let http = PackageHTTP()
         let temp = try PackageTempFolder()
         defer { temp.remove() }
 
-        if runner.find("npm") != nil {
+        if await runner.find("npm") != nil {
             let manifest = try temp.write("web/package.json", "{\"name\": \"w\", \"version\": \"1.0.0\", \"dependencies\": {\"lodash\": \"4.17.15\", \"minimist\": \"^1.2.0\"}}")
             let folder = manifest.deletingLastPathComponent()
-            _ = try runner.run("npm", arguments: ["install", "--package-lock-only", "--silent"], in: folder)
-            let backend = NPMBackend(manifestURL: manifest, runner: runner)
-            let result = await backend.check(graph: try backend.readGraph(), http: http)
+            _ = try await runner.run("npm", arguments: ["install", "--package-lock-only", "--silent"], in: folder)
+            let backend = NPMBackend(manifestURL: manifest, io: .disk, runner: runner)
+            let result = await backend.check(graph: try await backend.readGraph(), http: http)
             let lodash = try #require(result.updates.first { $0.packageID == "node_modules/lodash" })
             #expect(lodash.compatible == nil)
             #expect(lodash.isOutsideRule)

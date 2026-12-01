@@ -42,17 +42,20 @@ enum NinjaGeneratorError: Error, LocalizedError {
 /// @brief Generates compilation database using Ninja.
 struct NinjaGenerator {
 
-    private let fileManager = FileManager.default
-
     /// Path to the ninja executable, or nil to search for it
     private let executablePath: String?
+
+    /// The project's files and where ninja runs
+    private let io: ProjectIO
 
     /// @brief Create a generator.
     /// @param executablePath Path to the ninja executable, or nil to
     /// locate it at run time
+    /// @param io The project's I/O
     /// @return Nothing
-    init(executablePath: String? = nil) {
+    init(executablePath: String? = nil, io: ProjectIO) {
         self.executablePath = executablePath
+        self.io = io
     }
 
     /// @brief Generate compilation database for a Ninja project.
@@ -63,48 +66,26 @@ struct NinjaGenerator {
     /// @param buildDirectory Optional build directory name
     /// @param onOutput Optional callback for ninja output lines
     /// @return URL of the generated compile_commands.json file
-    func generate(
-        projectURL: URL,
-        buildDirectory: String? = nil,
-        onOutput: ((String) -> Void)? = nil
-    ) async throws -> URL {
-        // Determine build directory
+    func generate(projectURL: URL, buildDirectory: String? = nil, onOutput: ((String) -> Void)? = nil) async throws -> URL {
         let buildDir: URL
         if let buildDirName = buildDirectory {
             buildDir = projectURL.appendingPathComponent(buildDirName)
         } else {
             // Look for build.ninja in project root or common build directories
-            buildDir = try findBuildDirectory(in: projectURL)
+            buildDir = try await findBuildDirectory(in: projectURL)
         }
 
-        // Verify build directory exists
-        guard fileManager.fileExists(atPath: buildDir.path) else {
+        guard await io.fileSystem.exists(buildDir) else {
             throw NinjaGeneratorError.buildDirectoryNotFound(buildDir)
         }
 
-        onOutput?(
-            PackStrings.text("Running ninja to generate compilation database…").localized
-        )
-
-        // Run ninja -t compdb
-        let jsonOutput = try await runNinjaCompdb(
-            projectURL: projectURL,
-            buildDirURL: buildDir,
-            onOutput: onOutput
-        )
-
-        // Validate output
+        onOutput?(PackStrings.text("Running ninja to generate compilation database…").localized)
+        let jsonOutput = try await runNinjaCompdb(projectURL: projectURL, buildDirURL: buildDir, onOutput: onOutput)
         guard !jsonOutput.isEmpty else {
             throw CompilationDatabaseError.noCompilationCommands
         }
-
-        let destinationURL = try CompilationDatabaseFile.write(
-            Data(jsonOutput.utf8),
-            projectURL: projectURL
-        )
-        onOutput?(
-            PackStrings.text("Generated compilation database").localized
-        )
+        let destinationURL = try await CompilationDatabaseFile.write(Data(jsonOutput.utf8), projectURL: projectURL, fileSystem: io.fileSystem)
+        onOutput?(PackStrings.text("Generated compilation database").localized)
         return destinationURL
     }
 
@@ -113,81 +94,50 @@ struct NinjaGenerator {
     /// @brief Find the build directory with the Ninja build's files.
     /// @param projectURL The project root directory
     /// @return URL of the build directory
-    private func findBuildDirectory(in projectURL: URL) throws -> URL {
-        for directory in NinjaBuildSystem.buildDirectories {
-            if NinjaBuildSystem(buildDirectory: directory).buildFileURL(in: projectURL) != nil {
-                return directory.map {
-                    projectURL.appendingPathComponent($0)
-                } ?? projectURL
-            }
+    private func findBuildDirectory(in projectURL: URL) async throws -> URL {
+        guard let system = await NinjaBuildSystem.detect(in: projectURL, io: io) else {
+            throw NinjaGeneratorError.buildDirectoryNotFound(projectURL)
         }
-        throw NinjaGeneratorError.buildDirectoryNotFound(projectURL)
+        return system.buildDirectory.map { projectURL.appendingPathComponent($0) } ?? projectURL
     }
 
     /// @brief Run ninja -t compdb command.
+    /// @detail
+    /// ninja runs on the project's host, with the project's ninja
+    /// environment.
     /// @param projectURL The project root, for its build environment
     /// @param buildDirURL The build directory URL
     /// @param onOutput Optional callback for output
     /// @return JSON output as string
-    private func runNinjaCompdb(
-        projectURL: URL,
-        buildDirURL: URL,
-        onOutput: ((String) -> Void)?
-    ) async throws -> String {
-        // Find ninja executable
-        guard let ninjaPath = executablePath
-            ?? ExecutableFinder.findExecutable(named: "ninja") else {
+    private func runNinjaCompdb(projectURL: URL, buildDirURL: URL, onOutput: ((String) -> Void)?) async throws -> String {
+        let ninja: URL? = if let executablePath { URL(fileURLWithPath: executablePath) } else { await io.processHost.findExecutable(named: "ninja") }
+        guard let ninja else {
             throw CompilationDatabaseError.toolNotFound("ninja")
         }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ninjaPath)
-        process.arguments = ["-C", buildDirURL.path, "-t", "compdb"]
-
-        // Load environment from .aember/ninja-env if it exists
-        process.environment = BuildEnvironmentLoader.loadEnvironment(
-            projectURL: projectURL,
-            identifier: "ninja"
-        )
-
-        // Set up output pipes
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        // Run process
+        let environment = await BuildEnvironmentLoader.loadEnvironment(projectURL: projectURL, identifier: "ninja", io: io)
+        let launch = ProcessLaunch(executable: ninja, arguments: ["-C", buildDirURL.path, "-t", "compdb"], environment: environment)
+        let result: ProcessRunResult
         do {
-            try process.run()
-
-            // Drain stdout (contains JSON) and stderr, then wait
-            let (outputData, errorData) = await process.readToEnd(
-                output: outputPipe,
-                error: errorPipe
-            )
-
-            guard let jsonOutput = String(data: outputData, encoding: .utf8) else {
-                throw NinjaGeneratorError.ninjaCommandFailed("Invalid UTF-8 output")
+            guard let finished = try await io.processHost.run(launch) else {
+                throw NinjaGeneratorError.ninjaCommandFailed(PackStrings.text("Unknown error").localized)
             }
-
-            // Report stderr output, if any
-            if let errorOutput = String(data: errorData, encoding: .utf8),
-               !errorOutput.isEmpty {
-                onOutput?(errorOutput)
-            }
-
-            // Check exit status
-            if process.terminationStatus != 0 {
-                let errorMessage = String(data: errorData, encoding: .utf8)
-                    ?? PackStrings.text("Unknown error").localized
-                throw NinjaGeneratorError.ninjaCommandFailed(errorMessage)
-            }
-
-            return jsonOutput
+            result = finished
         } catch let error as NinjaGeneratorError {
             throw error
         } catch {
             throw NinjaGeneratorError.ninjaCommandFailed(error.localizedDescription)
         }
+        guard let jsonOutput = String(data: result.output, encoding: .utf8) else {
+            throw NinjaGeneratorError.ninjaCommandFailed("Invalid UTF-8 output")
+        }
+        // Report stderr output, if any
+        if let errorOutput = String(data: result.errorOutput, encoding: .utf8), !errorOutput.isEmpty {
+            onOutput?(errorOutput)
+        }
+        if result.status != 0 {
+            let errorMessage = String(data: result.errorOutput, encoding: .utf8) ?? PackStrings.text("Unknown error").localized
+            throw NinjaGeneratorError.ninjaCommandFailed(errorMessage)
+        }
+        return jsonOutput
     }
 }

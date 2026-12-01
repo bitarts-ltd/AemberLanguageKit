@@ -42,15 +42,15 @@ struct XcodeBuildSystem: DetectableBuildSystem {
         [project.map { "\($0)/project.pbxproj" }, workspace.map { "\($0)/contents.xcworkspacedata" }].compactMap { $0 }
     }
 
-    static func detect(in projectRoot: URL) -> XcodeBuildSystem? {
-        let (workspace, project) = XcodeProjectLookup.bundles(in: projectRoot)
+    static func detect(in projectRoot: URL, io: ProjectIO) async -> XcodeBuildSystem? {
+        let (workspace, project) = await XcodeProjectLookup.bundles(in: projectRoot, fileSystem: io.fileSystem)
         guard workspace != nil || project != nil else {
             return nil
         }
         return XcodeBuildSystem(workspace: workspace, project: project, scheme: nil)
     }
 
-    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) throws -> BuildCommand {
+    func command(for action: BuildAction, in projectRoot: URL, config: BuildProjectConfig?, filter: String?, outputDirectory: URL, context: any BuildSystemContext) async throws -> BuildCommand {
         var arguments: [String] = []
         if let workspace {
             arguments += ["-workspace", workspace]
@@ -58,7 +58,11 @@ struct XcodeBuildSystem: DetectableBuildSystem {
             arguments += ["-project", project]
         }
         let container = (workspace ?? project).map { ($0 as NSString).deletingPathExtension }
-        guard let scheme = config?.scheme ?? scheme ?? XcodeProjectLookup.preferredScheme(Self.schemes(in: projectRoot, system: self, context: context), named: container) else {
+        var chosen = config?.scheme ?? scheme
+        if chosen == nil {
+            chosen = XcodeProjectLookup.preferredScheme(await Self.schemes(in: projectRoot, system: self, context: context), named: container)
+        }
+        guard let scheme = chosen else {
             throw BuildCommandError.noCommand(PackStrings.text("xcodebuild lists no scheme for this project; add \"scheme\" to .aember/build.json.").localized)
         }
         arguments += ["-scheme", scheme]
@@ -85,7 +89,7 @@ struct XcodeBuildSystem: DetectableBuildSystem {
         // reads through the Build Server Protocol, which needs no
         // compilation database. Without it, xcodebuild's log gives one.
         //
-        if manager.findExecutable() != nil {
+        if await manager.findExecutable() != nil {
             do {
                 return .buildServer(try await manager.configure(projectURL: projectURL, workspace: workspace, project: project, scheme: scheme, onOutput: onOutput))
             } catch {
@@ -102,11 +106,11 @@ struct XcodeBuildSystem: DetectableBuildSystem {
     /// @param system The project's Xcode build system
     /// @param context Aember's tools
     /// @return The schemes, empty when listing fails
-    static func schemes(in root: URL, system: XcodeBuildSystem, context: any BuildSystemContext) -> [String] {
+    static func schemes(in root: URL, system: XcodeBuildSystem, context: any BuildSystemContext) async -> [String] {
         if let lister = context as? XcodeSchemeLister {
             return lister.schemes(in: root, system: system)
         }
-        return XcodeProjectLookup(xcodebuildPath: context.xcodebuildPath).schemes(in: root, workspace: system.workspace, project: system.project)
+        return await XcodeProjectLookup(xcodebuildPath: context.xcodebuildPath, io: context.io).schemes(in: root, workspace: system.workspace, project: system.project)
     }
 }
 
@@ -130,13 +134,14 @@ extension BuildSystemContext {
         toolPath("xcodebuild") ?? "/usr/bin/xcodebuild"
     }
 
-    /// Runs xcode-build-server, the context's or the one on the PATH
+    /// Runs xcode-build-server, the context's or the one on the
+    /// project host's PATH
     var xcodeBuildServerManager: XcodeBuildServerManager {
-        XcodeBuildServerManager(executablePath: toolPath("xcode-build-server"), xcodebuildPath: xcodebuildPath)
+        XcodeBuildServerManager(executablePath: toolPath("xcode-build-server"), xcodebuildPath: xcodebuildPath, io: io)
     }
 
     /// Writes a compilation database from xcodebuild's log
     var xcodeGenerator: XcodeGenerator {
-        XcodeGenerator(executablePath: toolPath("xcodebuild"))
+        XcodeGenerator(executablePath: toolPath("xcodebuild"), io: io)
     }
 }
