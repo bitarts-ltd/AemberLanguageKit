@@ -101,6 +101,15 @@ public struct ProjectDirectoryEntry: Sendable, Equatable {
     public var name: String {
         url.lastPathComponent
     }
+
+    /// @brief An item of a listing.
+    /// @param url The item
+    /// @param info What it is
+    /// @return The entry
+    public init(url: URL, info: ProjectFileInfo) {
+        self.url = url
+        self.info = info
+    }
 }
 
 // MARK: - Writing
