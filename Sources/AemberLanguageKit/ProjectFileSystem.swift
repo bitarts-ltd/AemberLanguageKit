@@ -137,14 +137,20 @@ public struct ProjectWriteOptions: Sendable, Equatable {
     /// never sees half of it
     public var isAtomic = true
 
+    /// The permission bits (mode & 0o7777) to give the file, as for a
+    /// file copied from another machine; nil keeps the replaced file's,
+    /// or gives a new one the default
+    public var permissions: UInt16?
+
     /// @brief Options for a write.
     /// @return The defaults: atomic, keeping the creation date
-    public init(expectedModificationDate: Date? = nil, failsIfExists: Bool = false, createsFolders: Bool = false, keepsCreationDate: Bool = true, isAtomic: Bool = true) {
+    public init(expectedModificationDate: Date? = nil, failsIfExists: Bool = false, createsFolders: Bool = false, keepsCreationDate: Bool = true, isAtomic: Bool = true, permissions: UInt16? = nil) {
         self.expectedModificationDate = expectedModificationDate
         self.failsIfExists = failsIfExists
         self.createsFolders = createsFolders
         self.keepsCreationDate = keepsCreationDate
         self.isAtomic = isAtomic
+        self.permissions = permissions
     }
 }
 

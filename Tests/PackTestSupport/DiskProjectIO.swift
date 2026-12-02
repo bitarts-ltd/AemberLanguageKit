@@ -147,6 +147,9 @@ public final class DiskProjectFileSystem: ProjectFileSystem, @unchecked Sendable
             throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: url])
         }
         try data.write(to: url, options: options.isAtomic ? .atomic : [])
+        if let permissions = options.permissions {
+            try manager.setAttributes([.posixPermissions: Int(permissions)], ofItemAtPath: url.path)
+        }
         guard let info = try Self.stat(url) else {
             throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: url])
         }
