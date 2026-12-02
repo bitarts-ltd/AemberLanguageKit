@@ -46,7 +46,10 @@ func pack(_ name: String, grammarSources: [String], grammarHeaderPaths: [String]
             exclude: ["LICENSE", "SOURCE"].filter { FileManager.default.fileExists(atPath: "\(packagePath)/Packs/\(name)/Grammar/\($0)") } + grammarExcludes,
             sources: grammarSources,
             publicHeadersPath: "include",
-            cSettings: grammarHeaderPaths.map { .headerSearchPath($0) } + grammarDefines.map { .define($0) } + [.unsafeFlags(["-Wno-unused-parameter"])]
+            // The grammars are tree-sitter's generated C, kept as it
+            // comes: its unused parameters and narrowing conversions
+            // aren't ours to fix
+            cSettings: grammarHeaderPaths.map { .headerSearchPath($0) } + grammarDefines.map { .define($0) } + [.unsafeFlags(["-Wno-unused-parameter", "-Wno-shorten-64-to-32"])]
         ),
         .target(
             name: "\(name)Pack",

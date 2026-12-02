@@ -167,6 +167,8 @@ struct CMakeGenerator {
                 case .exited:
                     outputLines.finish()?.forEach { onOutput?($0) }
                     errorLines.finish()?.forEach { onOutput?($0) }
+                @unknown default:
+                    break
                 }
             }
         } catch {
