@@ -5,11 +5,11 @@
     Copyright © 2026 BitArts, Ltd (warren@bitarts.us). MIT License: see LICENSE.
     @brief The interface every access to a project's files goes through.
     @details
-    A project's files may be on this Mac or, later, on another machine
-    reached through aember-server (plans-todo/server). Code that reads,
-    writes, lists or watches a project's files does it through the
-    window's ProjectFileSystem (ProjectWindowController.fileSystem),
-    never through FileManager or Data(contentsOf:), so the same code
+    A project's files may be on this Mac or on another machine reached
+    through aember-server. Code that reads, writes, lists or watches a
+    project's files does it through the window's ProjectFileSystem
+    (ProjectWindowController.fileSystem), never through FileManager or
+    Data(contentsOf:), so the same code
     works wherever the files are. Aember's own files (settings, History's stores, caches) stay direct.
 
     Everything that touches the disk is asynchronous: over a connection

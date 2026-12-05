@@ -6,11 +6,10 @@
     @brief The interface every process a project starts goes through.
     @details
     Language servers, builds and package managers' tools run where the
-    project's files are: on this Mac or, later, on another machine
-    reached through aember-server (plans-todo/server). They start
-    through the window's ProcessHost (ProjectWindowController
-    .processHost), never through Process or posix_spawn, so the same
-    code works wherever they run.
+    project's files are: on this Mac or on another machine reached
+    through aember-server. They start through the window's ProcessHost
+    (ProjectWindowController.processHost), never through Process or
+    posix_spawn, so the same code works wherever they run.
 
     A process is described by a ProcessLaunch: the program and its
     arguments (no shell), the working folder, the environment, and what
