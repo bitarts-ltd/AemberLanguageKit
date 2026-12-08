@@ -70,7 +70,7 @@ static void test_manifest(void) {
     CHECK(pack->abi_minor == AEMBER_PACK_ABI_MINOR);
     CHECK(same(pack->id, "typescript"));
     CHECK(same(pack->name.english, "TypeScript"));
-    CHECK(same(pack->version, "1.0.0"));
+    CHECK(same(pack->version, "2.0.0"));
     CHECK(same(pack->summary.english, "TypeScript and JavaScript files, their language servers, and npm, pnpm and Yarn"));
     CHECK(same(pair_value(pack->summary.translations, "de"), "TypeScript- und JavaScript-Dateien, ihre Sprachserver sowie npm, pnpm und Yarn"));
     CHECK(same(pack->author, "BitArts"));

@@ -1,7 +1,7 @@
 # The Python pack in C; see the SDK's C/pack.mk for the targets.
 
 NAME = python
-VERSION = 1.0.0
+VERSION = 2.0.0
 DISPLAY_NAME = Python
 SUMMARY = Python files, pylsp and pytest
 LANGUAGES = python

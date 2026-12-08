@@ -7,7 +7,7 @@
 # are static, so the three grammars link into one library.
 
 NAME = typescript
-VERSION = 1.0.0
+VERSION = 2.0.0
 DISPLAY_NAME = TypeScript
 SUMMARY = TypeScript and JavaScript files, their language servers, and npm, pnpm and Yarn
 LANGUAGES = javascript typescript tsx

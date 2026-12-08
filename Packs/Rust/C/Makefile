@@ -1,7 +1,7 @@
 # The Rust pack in C; see the SDK's C/pack.mk for the targets.
 
 NAME = rust
-VERSION = 1.0.0
+VERSION = 2.0.0
 DISPLAY_NAME = Rust
 SUMMARY = Rust files, rust-analyzer, Cargo builds and crates
 LANGUAGES = rust

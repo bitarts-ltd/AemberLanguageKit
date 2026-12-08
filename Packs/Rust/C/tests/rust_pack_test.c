@@ -357,7 +357,7 @@ static const aember_package_backend_t *backend(void) {
 static void defines_rust(void) {
     const aember_pack_t *pack = aember_pack_entry(&host);
     CHECK(pack->abi_major == AEMBER_PACK_ABI_MAJOR && pack->abi_minor == AEMBER_PACK_ABI_MINOR);
-    CHECK(same(pack->id, "rust") && same(pack->version, "1.0.0") && same(pack->author, "BitArts"));
+    CHECK(same(pack->id, "rust") && same(pack->version, "2.0.0") && same(pack->author, "BitArts"));
     CHECK(same(pack->summary.english, "Rust files, rust-analyzer, Cargo builds and crates") && pack->summary.translations != NULL);
     const aember_language_t *rust = pack->languages[0];
     CHECK(rust != NULL && pack->languages[1] == NULL);

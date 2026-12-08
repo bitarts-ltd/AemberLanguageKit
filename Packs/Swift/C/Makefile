@@ -1,7 +1,7 @@
 # The Swift pack in C; see the SDK's C/pack.mk for the targets.
 
 NAME = swift
-VERSION = 1.0.0
+VERSION = 2.0.0
 DISPLAY_NAME = Swift
 SUMMARY = Swift files, sourcekit-lsp, Swift packages and Xcode projects
 LANGUAGES = swift
