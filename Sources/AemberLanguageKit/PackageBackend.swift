@@ -104,6 +104,16 @@ public protocol PackageBackend: AnyObject {
     /// and can't find what to edit
     func command(for change: PackageChange, graph: PackageGraph, manifest: String, member: PackageMember?) throws -> PackageCommand
 
+    /// @brief declarationLine(of:in:), for a backend that has to ask
+    /// elsewhere (a pack on a server). The default calls
+    /// declarationLine(of:in:); hosts call this one.
+    func findDeclarationLine(of dependency: PackageDependency, in manifest: String) async -> Int?
+
+    /// @brief command(for:graph:manifest:member:), for a backend that
+    /// has to ask elsewhere (a pack on a server). The default calls
+    /// command(for:graph:manifest:member:); hosts call this one.
+    func makeCommand(for change: PackageChange, graph: PackageGraph, manifest: String, member: PackageMember?) async throws -> PackageCommand
+
     /// @brief Asks which packages have newer versions and known
     /// vulnerabilities. Reaches the network; never runs on its own.
     /// @param graph The graph last read
@@ -207,6 +217,14 @@ public enum PackageLocation {
 }
 
 extension PackageBackend {
+
+    public func findDeclarationLine(of dependency: PackageDependency, in manifest: String) async -> Int? {
+        declarationLine(of: dependency, in: manifest)
+    }
+
+    public func makeCommand(for change: PackageChange, graph: PackageGraph, manifest: String, member: PackageMember?) async throws -> PackageCommand {
+        try command(for: change, graph: graph, manifest: manifest, member: member)
+    }
 
     /// @brief By default packages are typed by name.
     /// @return nil
