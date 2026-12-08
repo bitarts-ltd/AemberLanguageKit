@@ -14,6 +14,11 @@ start from.
 The API is 0.x: it may change between minor versions until 1.0, and a
 pack is built for one minor version (see [Versions](#versions)).
 
+Packs are moving to a C interface, which runs them next to a project's
+files on macOS and Linux: its SDK and specification are in
+[`C/`](C/README.md). This page describes the Swift SDK, which the
+included packs use until they have moved.
+
 - [Quick start](#quick-start)
 - [The pack file](#the-pack-file)
 - [Versions](#versions)
