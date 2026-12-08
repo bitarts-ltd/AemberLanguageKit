@@ -36,6 +36,9 @@ def c_string(text):
     out = []
     for line in text.splitlines(keepends=True):
         escaped = line.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+        # "??" would start a trigraph
+        while "??" in escaped:
+            escaped = escaped.replace("??", "?\\?")
         out.append('"' + escaped + '"')
     return "\n    ".join(out) if out else '""'
 
