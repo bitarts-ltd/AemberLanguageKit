@@ -29,17 +29,21 @@ BASE_CFLAGS = -std=c11 -O2 -g -fPIC -fvisibility=hidden -Iinclude $(WARNINGS)
 ALL_CFLAGS = $(BASE_CFLAGS) $(CFLAGS)
 
 JSON = src/aember_json.c
-HEADERS = include/aember_pack.h include/aember_json.h
+HEADERS = include/aember_pack.h include/aember_json.h include/aember_loader.h
+LOADER = src/aember_loader.c
 
 .PHONY: all check test sanitize clean
 
-all: $(BUILD)/json_test $(BUILD)/test_host $(BUILD)/test_pack.$(SO) $(BUILD)/old_pack.$(SO) $(BUILD)/example.$(SO)
+all: $(BUILD)/json_test $(BUILD)/loader_test $(BUILD)/test_host $(BUILD)/test_pack.$(SO) $(BUILD)/old_pack.$(SO) $(BUILD)/example.$(SO)
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/json_test: tests/json_test.c $(JSON) $(HEADERS) | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -o $@ tests/json_test.c $(JSON)
+
+$(BUILD)/loader_test: tests/loader_test.c $(LOADER) $(HEADERS) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -o $@ tests/loader_test.c $(LOADER) $(DL_LIBS)
 
 # The host's own declarations are its tests', not a pack's
 $(BUILD)/test_host: tests/test_host.c $(JSON) $(HEADERS) | $(BUILD)
@@ -56,6 +60,7 @@ $(BUILD)/example.$(SO): Template/example_pack.c $(JSON) $(HEADERS) | $(BUILD)
 
 check test: all
 	$(BUILD)/json_test
+	$(BUILD)/loader_test $(BUILD)/test_pack.$(SO)
 	$(BUILD)/test_host $(BUILD)/test_pack.$(SO) $(BUILD)/old_pack.$(SO)
 
 sanitize:

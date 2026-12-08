@@ -7,3 +7,4 @@ DerivedData/
 .aember/
 /build
 *.profraw
+/Packs/*/C/build

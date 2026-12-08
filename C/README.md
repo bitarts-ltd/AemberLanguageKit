@@ -57,8 +57,11 @@ takes and replies.
 |---|---|
 | `include/aember_pack.h` | The interface: the descriptor, the contributions, the host table, every call's JSON |
 | `include/aember_json.h`, `src/aember_json.c` | The JSON helper packs compile in |
+| `include/aember_loader.h`, `src/aember_loader.c` | For loaders that only read packs' data: a host whose functions all fail |
 | `Template/` | A pack to start from, with a Makefile for every platform |
-| `tests/` | A test pack with one of everything, a test host that loads it and makes every call, and the JSON helper's tests |
+| `Scripts/make-pack-file.swift` | Makes a pack file from a pack's libraries, signed if given a key |
+| `Scripts/pack-c-data.py` | Turns a pack's queries and string catalog into a C header |
+| `tests/` | A test pack with one of everything, a test host that loads it and makes every call, the data-only host's tests, and the JSON helper's tests |
 | `Makefile` | `make check` and `make sanitize` |
 
 ## Versions
@@ -335,10 +338,37 @@ compiler, and the Linux ones with `zig cc` against glibc 2.17, so they load
 on any distribution from 2014 on. Everything a pack needs from outside it
 comes from the host, so a pack links nothing but the C library.
 
+## Pack files
+
+A pack ships as one `.aemberpack` file: a ustar archive of flat files,
+holding `manifest.json`, which lists every other file with its SHA-256
+and the library for each platform; an optional `signature.json`, an
+Ed25519 signature of the manifest's bytes, so one signature covers every
+file; and the libraries. The manifest also says what a loader lists
+before it loads the pack: its name, summary, author and languages.
+
+    Scripts/make-pack-file.swift --id python --version 1.0.0 --name Python \
+        --language python --macos build/macos-universal.dylib \
+        --linux-x86_64 build/linux-x86_64.so --linux-arm64 build/linux-arm64.so \
+        --sign key.hex --output python.aemberpack
+
+The key file holds an Ed25519 private key's 32-byte seed in hex. A loader
+trusts a pack signed by a key it trusts, or one the user approved by its
+manifest's SHA-256.
+
+## Loaders that only read data
+
+An editor that parses as the user types needs only a pack's languages:
+their files, comments, queries, code graph rules and grammars. It calls
+none of the pack's functions, but the entry point still takes a host:
+`aember_loader.h` gives one whose functions all fail. The Swift package's
+`CLanguagePack` reads a C pack's descriptor this way, as a `LanguagePack`
+whose only contributions are its languages.
+
 ## Testing
 
-`make check` builds the test pack, the test host and the JSON helper's
-tests, and runs them; `make sanitize` does the same under AddressSanitizer
+`make check` builds the test pack, the test host, the data-only host's
+test and the JSON helper's tests, and runs them; `make sanitize` does the same under AddressSanitizer
 and UndefinedBehaviorSanitizer. The test host (`tests/test_host.c`) is a
 whole host table on POSIX, with settings in memory, HTTP from canned
 answers and syntax nodes built by hand; a pack's own tests can load the

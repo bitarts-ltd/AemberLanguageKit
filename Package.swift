@@ -80,8 +80,17 @@ let package = Package(
         )
     ],
     targets: [
+        // aember_pack.h and the data-only host, for reading packs written
+        // in C (CLanguagePack)
+        .target(
+            name: "AemberPackABI",
+            path: "C",
+            sources: ["src/aember_loader.c"],
+            publicHeadersPath: "include"
+        ),
         .target(
             name: "AemberLanguageKit",
+            dependencies: ["AemberPackABI"],
             swiftSettings: [
                 .unsafeFlags(["-enable-library-evolution"]),
                 // The build and package code came from Aember, which is
@@ -92,7 +101,13 @@ let package = Package(
         ),
         .testTarget(
             name: "AemberLanguageKitTests",
-            dependencies: ["AemberLanguageKit"]
+            dependencies: ["AemberLanguageKit", "CTestPack"]
+        ),
+        // Packs written in C, linked into the tests; not a product
+        .target(
+            name: "CTestPack",
+            dependencies: ["AemberPackABI"],
+            path: "Tests/CTestPack"
         ),
         // What the packs' tests share; not a product
         .target(
