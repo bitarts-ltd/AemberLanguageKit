@@ -236,7 +236,45 @@ every folder there, newest version first.
 Four optional functions run on the project's host: `locate` finds the
 executable itself, `accepts` checks one found (a version check),
 `project_arguments` gives the arguments for a project, and `prepare` runs
-before the server starts.
+before the server starts. `tool` names the tool that provides the
+executable, when a pack declares one.
+
+## Tools
+
+An `aember_tool_t` describes a program the pack's contributions run, so the
+host can find it, or install it, and report on it. Its `kind` says what the
+host may do:
+
+- `AEMBER_TOOL_PROJECT`: the project's own (ESLint with the project's
+  plugins, a pinned Ruff). Looked for only in the project's folders
+  (`project_paths`: `node_modules/.bin`, `.venv/bin`), never installed.
+- `AEMBER_TOOL_TOOLCHAIN`: comes with a toolchain (`clangd`,
+  `rust-analyzer`, `sourcekit-lsp`). Found on the `PATH` and in
+  `search_directories`; when missing, the user gets `guidance`.
+- `AEMBER_TOOL_MANAGED`: installed by the host when it isn't found, into a
+  folder for the user (`~/.aember-server/tools/<id>/<version>/`), from its
+  `source`: a release download per platform checked by SHA-256, an npm
+  package run on the host's managed Node, or a pip package in a virtual
+  environment of its own.
+
+The host looks in the project's folders, then at a path the user set (the
+host setting named `path_setting`), then on the `PATH` and in
+`search_directories`, and last at the managed copy. `guidance` lists the
+commands that install the tool with each package manager (`brew`, `apt`,
+`dnf`, `pacman`, `rustup`, `npm`, `pip`), and the host shows those its
+machine has.
+
+```c
+static const aember_tool_guidance_t ra_rustup = {"rustup", "rustup component add rust-analyzer"};
+static const aember_tool_t rust_analyzer = {
+    .id = "rust-analyzer",
+    .display_name = {"rust-analyzer", NULL},
+    .kind = AEMBER_TOOL_TOOLCHAIN,
+    .executable = "rust-analyzer",
+    .search_directories = (const char *const[]){"~/.cargo/bin", NULL},
+    .guidance = (const aember_tool_guidance_t *const[]){&ra_rustup, NULL},
+};
+```
 
 ## Code graph
 

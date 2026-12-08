@@ -1098,6 +1098,16 @@ static void test_descriptor(const aember_pack_t *pack) {
     aember_json_t *options = aember_json_parse(server->initialization_options, strlen(server->initialization_options));
     CHECK(aember_json_bool(aember_json_get(options, "verbose"), false));
     aember_json_free(options);
+    CHECK(strcmp(server->tool, "test-ls") == 0);
+
+    const aember_tool_t *tool = pack->tools[0];
+    CHECK(pack->tools[1] == NULL);
+    CHECK(strcmp(tool->id, "test-ls") == 0 && tool->kind == AEMBER_TOOL_MANAGED && tool->source == AEMBER_SOURCE_RELEASE);
+    CHECK(strcmp(tool->version, "4.5.6") == 0 && strcmp(tool->path_setting, "testLsPath") == 0);
+    CHECK(strcmp(tool->project_paths[0], "node_modules/.bin") == 0 && tool->project_paths[1] == NULL);
+    CHECK(strcmp(tool->releases[0]->platform, "macos") == 0 && strcmp(tool->releases[0]->executable, "test-ls/bin/test-ls") == 0);
+    CHECK(tool->releases[1]->executable == NULL && tool->releases[2] == NULL);
+    CHECK(strcmp(tool->guidance[0]->manager, "brew") == 0 && strcmp(tool->guidance[1]->manager, "any") == 0);
 
     CHECK(pack->build_systems[0]->priority == 50);
     const aember_package_backend_t *backend = pack->package_backends[0];

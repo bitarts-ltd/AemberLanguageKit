@@ -83,7 +83,7 @@ extern "C" {
 #define AEMBER_PACK_ABI_MAJOR 0
 
 /// The ABI's minor version: additions
-#define AEMBER_PACK_ABI_MINOR 1
+#define AEMBER_PACK_ABI_MINOR 2
 
 /// The symbol a pack exports
 #define AEMBER_PACK_ENTRY_SYMBOL "aember_pack_entry"
@@ -397,7 +397,103 @@ typedef struct aember_language_server {
     /// @details
     /// Input: {}. Reply: null.
     aember_call_fn prepare;
+    /// The id of the tool (aember_tool_t) that provides the executable,
+    /// found and installed as the tool says; NULL finds executable as
+    /// above. locate still runs first. (0.2)
+    const char *tool;
 } aember_language_server_t;
+
+// MARK: - Tools
+
+/// @brief Where a tool comes from, and so whether the host may install it.
+typedef enum aember_tool_kind {
+    /// The project's own (a linter pinned with its plugins): found only in
+    /// the project's folders, never installed
+    AEMBER_TOOL_PROJECT = 0,
+    /// Comes with a toolchain (clangd with LLVM, rust-analyzer with
+    /// rustup): found next to it or on the PATH, guidance when missing
+    AEMBER_TOOL_TOOLCHAIN = 1,
+    /// Installed by the host when it isn't found, into a folder of its own
+    /// for the user, as the tool's source says
+    AEMBER_TOOL_MANAGED = 2
+} aember_tool_kind_t;
+
+/// @brief How a managed tool is installed.
+typedef enum aember_tool_source {
+    /// A release download per platform, checked by its SHA-256
+    AEMBER_SOURCE_RELEASE = 0,
+    /// An npm package at a version, run on the host's managed Node
+    AEMBER_SOURCE_NPM = 1,
+    /// A pip package at a version, in a virtual environment of its own,
+    /// made with the host's Python
+    AEMBER_SOURCE_PIP = 2
+} aember_tool_source_t;
+
+/// @brief A managed tool's download for one platform.
+/// @details
+/// The download is an archive (.tar.gz, .tgz, .tar.xz, .zip), a gzipped
+/// executable (.gz), or the executable itself, told by the URL's end.
+typedef struct aember_tool_release {
+    /// "macos", "linux-x86_64", "linux-arm64"
+    const char *platform;
+    /// Where it is downloaded from
+    const char *url;
+    /// Its SHA-256, in lowercase hex
+    const char *sha256;
+    /// The executable's path in the archive; NULL when the download is the
+    /// executable
+    const char *executable;
+} aember_tool_release_t;
+
+/// @brief A command that installs a tool with a package manager, shown
+/// when the host can't install it itself.
+typedef struct aember_tool_guidance {
+    /// "brew", "apt", "dnf", "pacman", "rustup", "npm", "pip", or "any"
+    /// for words that suit every host
+    const char *manager;
+    /// The command, or the words for "any"
+    const char *command;
+} aember_tool_guidance_t;
+
+/**
+    @brief A program a pack's contributions run: a language server or a
+    linter.
+    @details
+    The host finds a tool in this order, and reports where it came from:
+    the project's folders (project_paths), a path the user set (the host
+    setting path_setting), the PATH and search_directories, then, for a
+    managed tool, the copy installed for the user. A tool of the project's
+    is looked for only in the project. (0.2)
+*/
+typedef struct aember_tool {
+    /// Unique across packs ("pylsp", "typescript-language-server")
+    const char *id;
+    /// The name shown in the setup report
+    aember_text_t display_name;
+    aember_tool_kind_t kind;
+    /// The command's name ("pylsp")
+    const char *executable;
+    /// Folders in the project to look in, relative to its root
+    /// ("node_modules/.bin", ".venv/bin"); NULL-ended, or NULL
+    const char *const *project_paths;
+    /// Folders to look in after the PATH, as a language server's;
+    /// NULL-ended, or NULL
+    const char *const *search_directories;
+    /// The host setting that holds a path the user set ("pylspPath");
+    /// NULL for none
+    const char *path_setting;
+    /// A managed tool's version, installed into a folder of its own
+    const char *version;
+    /// How a managed tool is installed
+    aember_tool_source_t source;
+    /// An npm or pip package's name, as its installer is given it
+    /// ("python-lsp-server[all]")
+    const char *package;
+    /// A release tool's downloads; NULL-ended
+    const aember_tool_release_t *const *releases;
+    /// How to install it by hand; NULL-ended, or NULL
+    const aember_tool_guidance_t *const *guidance;
+} aember_tool_t;
 
 // MARK: - Build Systems
 
@@ -766,6 +862,8 @@ typedef struct aember_pack {
     const aember_package_backend_t *const *package_backends;
     const aember_output_parser_t *const *output_parsers;
     const aember_report_reader_t *const *report_readers;
+    /// The programs its contributions run (0.2)
+    const aember_tool_t *const *tools;
 } aember_pack_t;
 
 /// @brief The entry point every pack exports.

@@ -346,7 +346,31 @@ static const aember_language_server_t language_server = {
     .accepts = server_accepts,
     .project_arguments = server_project_arguments,
     .prepare = server_prepare,
+    .tool = "test-ls",
 };
+
+// MARK: - Tools
+
+static const aember_tool_release_t tool_macos = {"macos", "https://example.com/test-ls-macos.tar.gz", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "test-ls/bin/test-ls"};
+static const aember_tool_release_t tool_linux = {"linux-x86_64", "https://example.com/test-ls-linux.gz", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", NULL};
+static const aember_tool_guidance_t tool_brew = {"brew", "brew install test-ls"};
+static const aember_tool_guidance_t tool_any = {"any", "Download test-ls from example.com."};
+
+static const aember_tool_t tool = {
+    .id = "test-ls",
+    .display_name = {"Test LS", NULL},
+    .kind = AEMBER_TOOL_MANAGED,
+    .executable = "test-ls",
+    .project_paths = (const char *const[]){"node_modules/.bin", NULL},
+    .search_directories = (const char *const[]){"~/.test/bin", NULL},
+    .path_setting = "testLsPath",
+    .version = "4.5.6",
+    .source = AEMBER_SOURCE_RELEASE,
+    .releases = (const aember_tool_release_t *const[]){&tool_macos, &tool_linux, NULL},
+    .guidance = (const aember_tool_guidance_t *const[]){&tool_brew, &tool_any, NULL},
+};
+
+static const aember_tool_t *const tools[] = {&tool, NULL};
 
 // MARK: - Build System
 
@@ -1341,6 +1365,7 @@ static const aember_pack_t pack = {
     .package_backends = package_backends,
     .output_parsers = output_parsers,
     .report_readers = report_readers,
+    .tools = tools,
 };
 
 AEMBER_PACK_EXPORT const aember_pack_t *aember_pack_entry(const aember_host_t *host) {
