@@ -1,6 +1,6 @@
 # Rust pack in C: notes
 
-The port of `Packs/Rust/Sources/` (RustPack, CargoBuildSystem,
+The port of the Swift pack that was in `Packs/Rust/Sources/` (RustPack, CargoBuildSystem,
 CargoOutputParser, CargoBackend, CargoChecks, CratesIOSearch,
 PackCodeGraph) to the C ABI 0.2.
 

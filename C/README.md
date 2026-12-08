@@ -1,9 +1,7 @@
 # The C SDK for Language Packs
 
 The C interface between [Aember](https://aember.app)'s language packs and
-the programs that load them, and its specification. It replaces the
-Swift SDK in the folder above: packs move to it one at a time, and when
-all have moved, this becomes the SDK.
+the programs that load them, and its specification.
 
 A pack is a shared library that exports one function. Two kinds of
 program load it:
@@ -374,9 +372,9 @@ manifest's SHA-256.
 An editor that parses as the user types needs only a pack's languages:
 their files, comments, queries, code graph rules and grammars. It calls
 none of the pack's functions, but the entry point still takes a host:
-`aember_loader.h` gives one whose functions all fail. The Swift package's
-`CLanguagePack` reads a C pack's descriptor this way, as a `LanguagePack`
-whose only contributions are its languages.
+`aember_loader.h` gives one whose functions all fail. Aember reads a pack's
+languages this way. The repository's `Package.swift` offers the header and
+this loader to Swift apps as the `AemberPackABI` library.
 
 ## Testing
 

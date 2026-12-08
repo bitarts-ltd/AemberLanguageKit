@@ -1,6 +1,6 @@
 # Swift pack in C: notes
 
-The port of `Packs/Swift/Sources/` (the language and its code graph,
+The port of the Swift pack that was in `Packs/Swift/Sources/` (the language and its code graph,
 sourcekit-lsp, the SwiftPM and Xcode build systems, the swift test
 output parser, the xcresult reader, the SwiftPM backend with search and
 checks) to the C ABI 0.2.

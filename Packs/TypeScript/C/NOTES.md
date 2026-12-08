@@ -1,6 +1,6 @@
 # TypeScript pack in C: notes
 
-The port of `Packs/TypeScript/Sources/` (TypeScriptPack,
+The port of the Swift pack that was in `Packs/TypeScript/Sources/` (TypeScriptPack,
 TypeScriptBuildSystem, TSCOutputParser, PackCodeGraph, NPMBackend,
 PNPMBackend, YarnBackend, LockfileText, PackageWorkspaces,
 NodePackageChecks, NPMRegistrySearch) to the C ABI 0.2.
