@@ -70,6 +70,28 @@ import CTestPack
         #expect(graph.callShapes == nil)
     }
 
+    @Test func namesTheOtherContributions() throws {
+        let pack = try CLanguagePack(entry: try #require(c_test_pack_entry()), appVersion: "1.0.0")
+        let contributions = pack.contributions
+        #expect(contributions.buildSystems == [.init(id: "ctest-build", priority: 250)])
+        #expect(contributions.outputParsers == ["ctest-output"])
+        #expect(contributions.reportReaders == ["ctest-report"])
+        let backend = try #require(contributions.packageBackends.first)
+        #expect(backend.id == "ctest-packages" && backend.toolName == "ctool")
+        #expect(backend.displayName.english == "CTest Packages")
+        #expect(backend.installHint == LocalizedText("Install ctool", translations: ["de": "Installiere ctool"]))
+        #expect(backend.packageFileNames == ["Ctest.toml", "Ctest.lock"])
+        #expect(backend.dependencyKinds == ["normal", "dev"])
+        #expect(backend.bareVersionIsExact && backend.addStyle == "swiftPackage")
+        #expect(backend.functions == ["manifest", "readGraph", "search"])
+        let server = try #require(contributions.languageServers.first)
+        #expect(server.name == "ctest-lsp" && server.executable == "ctest-lsp" && server.arguments == ["--stdio"])
+        #expect(server.languages == ["ctest"] && server.serverKey == "ctest-family" && server.priority == 5)
+        #expect(server.restartsOnBuildServer && !server.restartsOnCompilationDatabase)
+        #expect(server.tool == "ctest-lsp" && server.functions == ["prepare"])
+        #expect(!contributions.isEmpty)
+    }
+
     @Test func refusesAnotherABI() throws {
         #expect(throws: CLanguagePackError.incompatibleABI(LanguagePackVersion(CLanguagePack.abiVersion.major, CLanguagePack.abiVersion.minor + 1))) {
             try CLanguagePack(entry: try #require(c_test_old_pack_entry()), appVersion: "1.0.0")

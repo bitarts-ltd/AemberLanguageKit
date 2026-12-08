@@ -15,8 +15,10 @@
     highlighter use them as they use a Swift pack's. The pack's functions
     (build systems, package backends, output parsers, report readers,
     language servers' hooks, a code graph's call shapes) are the server's
-    to call, so none of them is read here: a C pack contributes only its
-    languages to a loader of this kind.
+    to call, so none of them is called here: a C pack contributes its
+    languages to a loader of this kind, and names its other contributions
+    and their data (contributions) for the editor to stand in for each
+    with a call to the server.
 */
 
 import Foundation
@@ -35,7 +37,70 @@ public enum CLanguagePackError: Error, Equatable, Sendable {
     case missing(String)
 }
 
-/// @brief A C pack's languages, read from its descriptor.
+/// @brief What a C pack contributes besides its languages: each
+/// contribution's id and data, without its functions, which run on the
+/// server.
+public struct CPackContributions: Sendable, Equatable {
+
+    /// @brief A build system's id and priority.
+    public struct BuildSystem: Sendable, Equatable {
+        public let id: String
+        public let priority: Int
+    }
+
+    /// @brief A package backend's data.
+    public struct PackageBackend: Sendable, Equatable {
+        public let id: String
+        public let displayName: LocalizedText
+        public let toolName: String
+        public let installHint: LocalizedText
+        public let packageFileNames: [String]
+        /// Its kinds' raw values ("normal", "dev"); empty offers normal
+        public let dependencyKinds: [String]
+        public let bareVersionIsExact: Bool
+        /// "requirement" or "swiftPackage"
+        public let addStyle: String
+        /// The functions it has, by the descriptor's names ("check",
+        /// "search")
+        public let functions: Set<String>
+    }
+
+    /// @brief A language server's data.
+    public struct LanguageServer: Sendable, Equatable {
+        public let name: String
+        public let executable: String
+        public let arguments: [String]
+        public let languages: [String]
+        public let serverKey: String?
+        public let priority: Int
+        public let searchDirectories: [String]
+        public let initializationOptions: String?
+        public let installGuidance: LocalizedText?
+        public let restartsOnCompilationDatabase: Bool
+        public let restartsOnBuildServer: Bool
+        public let tool: String?
+        /// The functions it has ("locate", "accepts", "projectArguments",
+        /// "prepare")
+        public let functions: Set<String>
+    }
+
+    public var buildSystems: [BuildSystem] = []
+    public var packageBackends: [PackageBackend] = []
+    public var outputParsers: [String] = []
+    public var reportReaders: [String] = []
+    public var languageServers: [LanguageServer] = []
+
+    public init() {
+    }
+
+    /// @brief Whether it contributes nothing.
+    public var isEmpty: Bool {
+        buildSystems.isEmpty && packageBackends.isEmpty && outputParsers.isEmpty && reportReaders.isEmpty && languageServers.isEmpty
+    }
+}
+
+/// @brief A C pack's languages, read from its descriptor, and the
+/// names and data of its other contributions.
 public final class CLanguagePack: LanguagePack {
 
     /// The C ABI this SDK reads (AEMBER_PACK_ABI_MAJOR and _MINOR)
@@ -58,6 +123,9 @@ public final class CLanguagePack: LanguagePack {
     public let manifest: LanguagePackManifest
 
     public let languages: [LanguageDefinition]
+
+    /// Its other contributions, for the server to run
+    public let contributions: CPackContributions
 
     /// The ABI the pack was built for
     public let packABI: LanguagePackVersion
@@ -95,6 +163,56 @@ public final class CLanguagePack: LanguagePack {
             }
         }
         self.languages = languages
+        contributions = Self.contributions(pack)
+    }
+
+    /// @brief Reads the descriptor's contributions other than languages.
+    private static func contributions(_ pack: aember_pack_t) -> CPackContributions {
+        var result = CPackContributions()
+        for system in list(pack.build_systems) {
+            if let id = string(system.id) {
+                result.buildSystems.append(.init(id: id, priority: Int(system.priority)))
+            }
+        }
+        for parser in list(pack.output_parsers) {
+            if let id = string(parser.id) {
+                result.outputParsers.append(id)
+            }
+        }
+        for reader in list(pack.report_readers) {
+            if let id = string(reader.id) {
+                result.reportReaders.append(id)
+            }
+        }
+        for backend in list(pack.package_backends) {
+            guard let id = string(backend.id) else {
+                continue
+            }
+            let functions: [(String, Bool)] = [("manifest", backend.manifest != nil), ("lockfiles", backend.lockfiles != nil), ("findTool", backend.find_tool != nil), ("readGraph", backend.read_graph != nil), ("declarationLine", backend.declaration_line != nil), ("command", backend.command != nil), ("check", backend.check != nil), ("addSources", backend.add_sources != nil), ("search", backend.search != nil), ("searchDetails", backend.search_details != nil), ("identity", backend.identity != nil)]
+            result.packageBackends.append(.init(id: id, displayName: text(backend.display_name) ?? LocalizedText(id), toolName: string(backend.tool_name) ?? id, installHint: text(backend.install_hint) ?? "", packageFileNames: strings(backend.package_file_names), dependencyKinds: strings(backend.dependency_kinds), bareVersionIsExact: backend.bare_version_is_exact, addStyle: backend.add_style == AEMBER_ADD_SWIFT_PACKAGE ? "swiftPackage" : "requirement", functions: Set(functions.filter(\.1).map(\.0))))
+        }
+        for server in list(pack.language_servers) {
+            guard let name = string(server.name), let executable = string(server.executable) else {
+                continue
+            }
+            let functions: [(String, Bool)] = [("locate", server.locate != nil), ("accepts", server.accepts != nil), ("projectArguments", server.project_arguments != nil), ("prepare", server.prepare != nil)]
+            let triggers = server.restart_triggers
+            result.languageServers.append(.init(name: name, executable: executable, arguments: strings(server.arguments), languages: strings(server.languages), serverKey: string(server.server_key), priority: Int(server.priority), searchDirectories: strings(server.search_directories), initializationOptions: string(server.initialization_options), installGuidance: text(server.install_guidance), restartsOnCompilationDatabase: triggers & UInt32(AEMBER_RESTART_COMPILATION_DATABASE.rawValue) != 0, restartsOnBuildServer: triggers & UInt32(AEMBER_RESTART_BUILD_SERVER.rawValue) != 0, tool: string(server.tool), functions: Set(functions.filter(\.1).map(\.0))))
+        }
+        return result
+    }
+
+    /// @brief The items of a NULL-ended list of pointers.
+    private static func list<T>(_ pointer: UnsafePointer<UnsafePointer<T>?>?) -> [T] {
+        guard var item = pointer else {
+            return []
+        }
+        var result: [T] = []
+        while let value = item.pointee {
+            result.append(value.pointee)
+            item += 1
+        }
+        return result
     }
 
     // MARK: - Reading the Descriptor

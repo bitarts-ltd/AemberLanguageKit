@@ -12,6 +12,9 @@ The header defines, for each query file Queries/NAME.scm,
 
     static const char pack_query_NAME[] = "...";
 
+and for a pack with several languages, each with a folder of its own
+(Queries/LANGUAGE/NAME.scm), pack_query_LANGUAGE_NAME;
+
 and for each key in the catalog an aember_text_t named from its first
 words (lowercase, non-letters as _, at most six words), with its
 translations:
@@ -69,15 +72,21 @@ def main():
     ]
     queries = os.path.join(folder, "Queries")
     if os.path.isdir(queries):
-        for name in sorted(os.listdir(queries)):
-            if not name.endswith(".scm"):
+        for entry in sorted(os.listdir(queries)):
+            path = os.path.join(queries, entry)
+            if os.path.isdir(path):
+                files = [(f"{entry}_{name[:-4]}", os.path.join(path, name)) for name in sorted(os.listdir(path)) if name.endswith(".scm")]
+            elif entry.endswith(".scm"):
+                files = [(entry[:-4], path)]
+            else:
                 continue
-            with open(os.path.join(queries, name), encoding="utf-8") as f:
-                # Without its last newlines, as the Swift packs embed it
-                source = f.read().rstrip("\n")
-            identifier = re.sub(r"[^a-z0-9]", "_", name[:-4].lower())
-            lines.append(f"static const char pack_query_{identifier}[] =\n    {c_string(source)};")
-            lines.append("")
+            for name, file in files:
+                with open(file, encoding="utf-8") as f:
+                    # Without its last newlines, as the Swift packs embed it
+                    source = f.read().rstrip("\n")
+                identifier = re.sub(r"[^a-z0-9]", "_", name.lower())
+                lines.append(f"static const char pack_query_{identifier}[] =\n    {c_string(source)};")
+                lines.append("")
     catalog = os.path.join(folder, "Strings.xcstrings")
     if os.path.exists(catalog):
         with open(catalog, encoding="utf-8") as f:

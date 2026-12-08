@@ -76,6 +76,48 @@ static const aember_language_t bare_language = {
 
 static const aember_language_t *const languages[] = {&language, &bare_language, NULL};
 
+static aember_status_t no_function(aember_call_t *call) {
+    (void)call;
+    return AEMBER_FAILED;
+}
+
+static const aember_build_system_t build_system = {.id = "ctest-build", .priority = 250, .detect = no_function, .command = no_function};
+static const aember_build_system_t *const build_systems[] = {&build_system, NULL};
+
+static const aember_pair_t hint_translations[] = {{"de", "Installiere ctool"}, {NULL, NULL}};
+static const aember_package_backend_t backend = {
+    .id = "ctest-packages",
+    .display_name = {"CTest Packages", NULL},
+    .tool_name = "ctool",
+    .install_hint = {"Install ctool", hint_translations},
+    .package_file_names = (const char *const[]){"Ctest.toml", "Ctest.lock", NULL},
+    .dependency_kinds = (const char *const[]){"normal", "dev", NULL},
+    .bare_version_is_exact = true,
+    .add_style = AEMBER_ADD_SWIFT_PACKAGE,
+    .manifest = no_function,
+    .read_graph = no_function,
+    .search = no_function,
+};
+static const aember_package_backend_t *const backends[] = {&backend, NULL};
+
+static const aember_output_parser_t parser = {.id = "ctest-output"};
+static const aember_output_parser_t *const parsers[] = {&parser, NULL};
+static const aember_report_reader_t reader = {.id = "ctest-report", .read = no_function};
+static const aember_report_reader_t *const readers[] = {&reader, NULL};
+
+static const aember_language_server_t server = {
+    .name = "ctest-lsp",
+    .executable = "ctest-lsp",
+    .arguments = (const char *const[]){"--stdio", NULL},
+    .languages = (const char *const[]){"ctest", NULL},
+    .server_key = "ctest-family",
+    .priority = 5,
+    .restart_triggers = AEMBER_RESTART_BUILD_SERVER,
+    .prepare = no_function,
+    .tool = "ctest-lsp",
+};
+static const aember_language_server_t *const servers[] = {&server, NULL};
+
 static const aember_pack_t pack = {
     .abi_major = AEMBER_PACK_ABI_MAJOR,
     .abi_minor = AEMBER_PACK_ABI_MINOR,
@@ -86,6 +128,11 @@ static const aember_pack_t pack = {
     .author = "BitArts",
     .homepage = "https://example.com/ctest",
     .languages = languages,
+    .language_servers = servers,
+    .build_systems = build_systems,
+    .package_backends = backends,
+    .output_parsers = parsers,
+    .report_readers = readers,
 };
 
 static const aember_pack_t old_pack = {

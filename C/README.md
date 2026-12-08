@@ -57,6 +57,8 @@ takes and replies.
 |---|---|
 | `include/aember_pack.h` | The interface: the descriptor, the contributions, the host table, every call's JSON |
 | `include/aember_json.h`, `src/aember_json.c` | The JSON helper packs compile in |
+| `include/aember_util.h`, `src/aember_util.c` | Helpers most packs need: growing buffers and string lists, paths in the project, reading files, the project's build environment, finding a tool, streaming a process's lines to the host, writing a compilation database |
+| `pack.mk` | The shared Makefile the packs in `../Packs/` include: set a few variables and get `make`, `make check`, `make pack` and `make data` |
 | `include/aember_loader.h`, `src/aember_loader.c` | For loaders that only read packs' data: a host whose functions all fail |
 | `Template/` | A pack to start from, with a Makefile for every platform |
 | `Scripts/make-pack-file.swift` | Makes a pack file from a pack's libraries, signed if given a key |
@@ -337,6 +339,17 @@ The template's Makefile builds the macOS library universal with the Mac's
 compiler, and the Linux ones with `zig cc` against glibc 2.17, so they load
 on any distribution from 2014 on. Everything a pack needs from outside it
 comes from the host, so a pack links nothing but the C library.
+
+A pack with a grammar, queries, a string catalog or tests can include
+`pack.mk` instead, as the packs in `../Packs/*/C/` do. Its Makefile sets
+`NAME`, `VERSION`, `DISPLAY_NAME`, `SUMMARY`, `LANGUAGES`,
+`PACK_SOURCES`, `GRAMMAR_SOURCES` (with `GRAMMAR_FLAGS` when a grammar
+needs more include folders), `TESTS` and `TEST_SUPPORT`, then
+`include path/to/C/pack.mk`. `make` builds for this machine, `make check`
+builds and runs each test in `tests/`, `make pack` builds every platform
+into `build/<NAME>.aemberpack`, `make pack-macos` makes one without zig,
+and `make data` writes `pack_data.h` from `../Queries` and
+`../Strings.xcstrings` with `Scripts/pack-c-data.py`.
 
 ## Pack files
 
