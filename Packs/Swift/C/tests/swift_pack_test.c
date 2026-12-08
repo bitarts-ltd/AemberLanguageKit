@@ -243,6 +243,14 @@ static bool host_canceled(aember_call_t *call) {
     return false;
 }
 
+/// @brief Gives a path with /var as the link it is on macOS, to
+/// /private/var; others as they are.
+static aember_status_t host_real_path(aember_call_t *call, const char *path, char **real) {
+    (void)call;
+    *real = aember_has_prefix(path, "/var/") ? aember_format("/private%s", path) : dup(path);
+    return AEMBER_OK;
+}
+
 /// @brief Finds the files and folders the test put in the tables.
 static aember_status_t host_stat(aember_call_t *call, const char *path, aember_file_info_t *info) {
     (void)call;
@@ -386,6 +394,7 @@ static void host_init(void) {
     host.read = host_read;
     host.list = host_list;
     host.write = host_write;
+    host.real_path = host_real_path;
     host.environment = host_environment;
     host.find_executable = host_find_executable;
     host.run = host_run;
@@ -684,6 +693,31 @@ static void test_read_graph_reads_pins_and_checkouts(void) {
     aember_json_free(graph);
 }
 
+/// @brief A path dependency is shown relative to the manifest's
+/// folder when the folder is reached through a link: dump-package gives
+/// the path with links resolved.
+static void test_read_graph_shows_a_path_dependency_through_a_link(void) {
+    fake_reset();
+    install("swift");
+    put_file("/var/t/App/Package.swift", "// swift-tools-version: 6.0\n", false);
+    answer_run("swift package dump-package", 0, "{\"name\": \"App\", \"dependencies\": [{\"fileSystem\": [{\"identity\": \"leaf\", \"path\": \"/private/var/t/Leaf\"}]}], \"targets\": []}", "");
+    aember_json_t *graph = call_with(pack->package_backends[0]->read_graph, "/var/t/App", "{\"manifest\": \"/var/t/App/Package.swift\"}", NULL);
+    const aember_json_t *rule = aember_json_get(aember_json_at(aember_json_get(graph, "dependencies"), 0), "rule");
+    CHECK(same(aember_json_get_string(rule, "type"), "path"));
+    CHECK(same(aember_json_get_string(rule, "value"), "../Leaf"));
+    aember_json_free(graph);
+}
+
+/// @brief A path dependency's declaration is found when the manifest's
+/// folder is reached through a link and its location has links resolved.
+static void test_declaration_line_of_a_path_dependency_through_a_link(void) {
+    fake_reset();
+    const char *input = "{\"manifest\": \"/var/t/App/Package.swift\", \"manifestText\": \"let package = Package(\\n    name: \\\"App\\\",\\n    dependencies: [\\n        .package(path: \\\"../Leaf\\\"),\\n    ]\\n)\\n\", \"dependency\": {\"name\": \"leaf\", \"rule\": {\"type\": \"path\", \"value\": \"../Leaf\"}, \"location\": \"/private/var/t/Leaf\"}}";
+    aember_json_t *line = call_with(pack->package_backends[0]->declaration_line, "/var/t/App", input, NULL);
+    CHECK(aember_json_type(line) == AEMBER_JSON_NUMBER && aember_json_integer(line, 0) == 4);
+    aember_json_free(line);
+}
+
 /// @brief A failing or missing swift is reported.
 static void test_read_graph_reports_the_tool(void) {
     aember_call_fn read_graph = pack->package_backends[0]->read_graph;
@@ -916,6 +950,8 @@ int main(int argc, char **argv) {
     test_reads_bundle_through_tool();
     test_read_graph_runs_show_dependencies_only_once_resolved();
     test_read_graph_reads_pins_and_checkouts();
+    test_read_graph_shows_a_path_dependency_through_a_link();
+    test_declaration_line_of_a_path_dependency_through_a_link();
     test_read_graph_reports_the_tool();
     test_swift_check_lists_tags();
     test_list_is_downloaded_once_a_day();

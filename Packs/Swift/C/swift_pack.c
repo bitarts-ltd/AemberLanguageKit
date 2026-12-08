@@ -1279,6 +1279,21 @@ static aember_status_t package_find_tool(aember_call_t *call) {
     return status;
 }
 
+/// @brief A folder with its links resolved, as dump-package gives a
+/// path dependency's path (/private/var for /var on macOS).
+/// @param call The call, for the host
+/// @param folder The folder
+/// @return The real path, to free, or NULL when the host can't say
+static char *real_folder(aember_call_t *call, const char *folder) {
+    char *real = NULL;
+    if (call->host->real_path(call, folder, &real) != AEMBER_OK || real == NULL) {
+        return NULL;
+    }
+    char *copy = aember_format("%s", real);
+    call->host->release(real);
+    return copy;
+}
+
 /// @brief Reads the direct dependencies and the resolved graph without
 /// the network: dump-package, Package.resolved, and show-dependencies
 /// once the package has been resolved (.build/workspace-state.json
@@ -1300,8 +1315,12 @@ static aember_status_t package_read_graph(aember_call_t *call) {
         return reply_written_error(call, &error.writer, error.status);
     }
     aember_json_writer_free(&error.writer);
+    // dump-package gives a path dependency's path with links resolved,
+    // so it is shown relative to the folder's real path
+    char *real = real_folder(call, folder);
     swiftpm_dump_t dump;
-    bool read = swiftpm_parse_dump(ran.output, ran.output_length, folder, &dump);
+    bool read = swiftpm_parse_dump(ran.output, ran.output_length, real != NULL ? real : folder, &dump);
+    free(real);
     ran_free(&ran);
     if (!read) {
         swiftpm_dump_free(&dump);
@@ -1373,7 +1392,11 @@ static aember_status_t package_declaration_line(aember_call_t *call) {
     const aember_json_t *dependency = aember_json_get(input, "dependency");
     const char *text = aember_json_get_string(input, "manifestText");
     const char *type = aember_json_get_string(aember_json_get(dependency, "rule"), "type");
-    long line = folder != NULL && text != NULL ? swiftpm_declaration_line(aember_json_get_string(dependency, "location"), type != NULL && strcmp(type, "path") == 0, text, folder) : 0;
+    // A path dependency's location has its links resolved, so the
+    // manifest's paths are resolved against the folder's real path
+    char *real = folder != NULL ? real_folder(call, folder) : NULL;
+    long line = folder != NULL && text != NULL ? swiftpm_declaration_line(aember_json_get_string(dependency, "location"), type != NULL && strcmp(type, "path") == 0, text, real != NULL ? real : folder) : 0;
+    free(real);
     free(folder);
     aember_json_free(input);
     if (line == 0) {
