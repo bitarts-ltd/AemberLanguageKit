@@ -26,7 +26,7 @@ extern "C" {
 /// @details
 /// The table is static and the same for every call; its app version and
 /// platform are those of the first call.
-/// @param app_version The loader's version ("1.0.10")
+/// @param app_version The loader's version ("1.1.0")
 /// @param platform The platform ("macos")
 /// @return The host, valid for the rest of the process
 const aember_host_t *aember_data_only_host(const char *app_version, const char *platform);
