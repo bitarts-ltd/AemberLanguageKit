@@ -45,12 +45,14 @@ The header writes it `"?\?="`. pack-c-data.py should escape `?` before
 
 ## Tools
 
-- **tsc**: MANAGED, npm package `typescript` at `7.0.0`. The server
-  accepts only TypeScript 7 or later (`tsc --version`), so the pin must
-  stay at 7 or above. 7.0.0 is the newest I can name; check npm for a
-  later 7.x before shipping.
-- **typescript-language-server**: MANAGED, npm package at `4.3.3`, the
-  newest version I'm confident of; check npm. It needs a tsserver from
+- **tsc**: MANAGED, npm package `typescript` at `7.0.2`, the first 7.x
+  on npm (there is no 7.0.0); its `tsc --lsp --stdio` answers
+  initialize. The server accepts only TypeScript 7 or later
+  (`tsc --version`), so the pin must stay at 7 or above.
+- **typescript-language-server**: MANAGED, npm package at `6.1.0`, the
+  latest on npm in December 2026. 5.0 and 6.0 only raised the Node it
+  needs, to 22.22.2, which the server's managed Node (26.14.0) meets.
+  It needs a tsserver from
   TypeScript 5 or 6, which the managed install doesn't bring. The
   project's `node_modules` must have one, or the user installs it with
   the guidance's command.
